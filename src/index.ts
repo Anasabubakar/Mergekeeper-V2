@@ -8,11 +8,13 @@ const JSON_HEADERS = {
 } as const;
 
 export default {
-  async fetch(request, env): Promise<Response> {
+  async fetch(request, env, ctx): Promise<Response> {
     const url = new URL(request.url);
 
     if (url.pathname === "/webhooks/github") {
-      return handleGitHubWebhook(request, env);
+      return handleGitHubWebhook(request, env, {
+        waitUntil: (promise) => ctx.waitUntil(promise)
+      });
     }
 
     if (url.pathname === "/github/setup") {
