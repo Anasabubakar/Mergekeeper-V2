@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import test from "node:test";
 
 import { handleTelegramWebhook } from "../src/telegram/webhook.ts";
 
 const secret = "telegram-webhook-secret-with-enough-entropy";
 const rootMaintainer = maintainer(1, 6276900263);
+const aiEncryptionKey = Buffer.from("a".repeat(32)).toString("base64url");
 const env = {
+  AI_CONFIG_ENCRYPTION_KEY: aiEncryptionKey,
   DB: createDatabase({ firstResults: [rootMaintainer] }),
   GITHUB_APP_SLUG: "mergekeeper",
   TELEGRAM_BOT_TOKEN: "1234567890:test-token",
@@ -142,7 +145,10 @@ test("claims a valid invite and authorizes the Telegram user", async () => {
 
   assert.equal(response.status, 202);
   assert.deepEqual(await response.json(), { accepted: true, handled: "invite_claimed" });
-  assert.equal(messages[0].text, "Connected to MergeKeeperBot. Use /connect to link a GitHub installation.");
+  assert.equal(
+    messages[0].text,
+    "Connected to MergeKeeperBot. Use /connect to link a GitHub installation. Use /ai to configure an AI provider. Recommended: AgentRouter https://agentrouter.org/register?aff=LSWT"
+  );
 });
 
 test("creates a state-bound GitHub App installation link", async () => {
@@ -164,6 +170,78 @@ test("creates a state-bound GitHub App installation link", async () => {
     /^Connect GitHub installation \(valid for 10 minutes\):\nhttps:\/\/github\.com\/apps\/mergekeeper\/installations\/new\?state=[A-Za-z0-9_-]{43}$/
   );
   assert.match(database.statements[1].bindings[0], /^[a-f0-9]{64}$/);
+});
+
+test("recommends AgentRouter when AI provider configuration is missing", async () => {
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "/ai")),
+    { ...env, DB: createDatabase({ firstResults: [rootMaintainer, null] }) },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { accepted: true, handled: "ai_status" });
+  assert.match(messages[0].text, /AI provider - not configured/);
+  assert.match(messages[0].text, /https:\/\/agentrouter\.org\/register\?aff=LSWT/);
+  assert.match(messages[0].text, /\/ai agentrouter/);
+});
+
+test("starts the recommended AgentRouter setup session", async () => {
+  const database = createDatabase({ firstResults: [rootMaintainer] });
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "/ai agentrouter")),
+    { ...env, DB: database },
+    {
+      now: new Date("2026-08-16T12:00:00.000Z"),
+      telegramFetcher: createTelegramFetcher(messages)
+    }
+  );
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { accepted: true, handled: "ai_setup_started" });
+  assert.deepEqual(database.statements[1].bindings, [
+    1,
+    "https://agentrouter.org/v1",
+    "gpt-5.6-sol",
+    "2026-08-16T12:10:00.000Z"
+  ]);
+  assert.match(messages[0].text, /awaiting API key/);
+});
+
+test("encrypts a pending AI key and deletes its Telegram message", async () => {
+  const database = createDatabase({
+    firstResults: [
+      rootMaintainer,
+      {
+        base_url: "https://agentrouter.org/v1",
+        model: "gpt-5.6-sol",
+        expires_at: "2026-08-16T12:10:00.000Z"
+      }
+    ]
+  });
+  const messages = [];
+  const apiKey = "sk-test-telegram-provider-key";
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, apiKey, { messageId: 123 })),
+    { ...env, DB: database },
+    {
+      now: new Date("2026-08-16T12:01:00.000Z"),
+      telegramFetcher: createTelegramFetcher(messages)
+    }
+  );
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { accepted: true, handled: "ai_configured" });
+  assert.equal(database.statements[2].bindings.includes(apiKey), false);
+  assert.equal(messages[0].method, "deleteMessage");
+  assert.deepEqual(
+    { chat_id: messages[0].chat_id, message_id: messages[0].message_id },
+    { chat_id: 6276900263, message_id: 123 }
+  );
+  assert.equal(messages[1].method, "sendMessage");
+  assert.match(messages[1].text, /Model: gpt-5\.6-sol/);
 });
 
 test("rejects malformed JSON after authenticating the request", async () => {
@@ -198,10 +276,15 @@ test("rejects oversized Telegram updates", async () => {
   assert.deepEqual(await response.json(), { error: "payload_too_large" });
 });
 
-function createUpdate(senderId, text, { chatId = senderId, chatType = "private" } = {}) {
+function createUpdate(
+  senderId,
+  text,
+  { chatId = senderId, chatType = "private", messageId = 42 } = {}
+) {
   return JSON.stringify({
     update_id: 9001,
     message: {
+      message_id: messageId,
       chat: { id: chatId, type: chatType },
       from: { id: senderId, is_bot: false, first_name: "Maintainer" },
       text
@@ -222,9 +305,13 @@ function createRequest(body, overrides = {}) {
 }
 
 function createTelegramFetcher(messages) {
-  return async (_input, init) => {
-    messages.push(JSON.parse(init.body));
-    return Response.json({ ok: true, result: { message_id: messages.length } });
+  return async (input, init) => {
+    const method = new URL(input).pathname.split("/").at(-1);
+    messages.push({ method, ...JSON.parse(init.body) });
+    return Response.json({
+      ok: true,
+      result: method === "deleteMessage" ? true : { message_id: messages.length }
+    });
   };
 }
 

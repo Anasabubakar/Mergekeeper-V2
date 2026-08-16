@@ -6,6 +6,10 @@ import {
   createMaintainerInvite,
   findMaintainerByTelegramUserId
 } from "../db/onboarding.ts";
+import {
+  AGENTROUTER_REFERRAL_URL,
+  handleAiProviderTelegramInput
+} from "./ai-provider.ts";
 import { sendTelegramMessage } from "./bot-api.ts";
 
 const MAX_TELEGRAM_PAYLOAD_BYTES = 1024 * 1024;
@@ -18,6 +22,7 @@ const JSON_HEADERS = {
 
 type TelegramWebhookEnv = Pick<
   Env,
+  | "AI_CONFIG_ENCRYPTION_KEY"
   | "DB"
   | "GITHUB_APP_SLUG"
   | "TELEGRAM_BOT_TOKEN"
@@ -94,6 +99,23 @@ export async function handleTelegramWebhook(
         username: env.TELEGRAM_BOT_USERNAME,
         chatId: metadata.chatId
       });
+    }
+
+    const aiResult = await handleAiProviderTelegramInput(
+      {
+        command,
+        text: metadata.text,
+        messageId: metadata.messageId,
+        maintainerId: maintainer.id,
+        chatId: metadata.chatId,
+        now
+      },
+      env,
+      dependencies.telegramFetcher
+    );
+
+    if (aiResult !== null) {
+      return jsonResponse({ accepted: true, handled: aiResult }, 202);
     }
 
     if (command?.name === "invite") {
@@ -181,7 +203,7 @@ async function handleUnclaimedTelegramUser({
   await sendTelegramMessage({
     token,
     chatId,
-    text: `Connected to ${username}. Use /connect to link a GitHub installation.`,
+    text: `Connected to ${username}. Use /connect to link a GitHub installation. Use /ai to configure an AI provider. Recommended: AgentRouter ${AGENTROUTER_REFERRAL_URL}`,
     fetcher
   });
   return jsonResponse({ accepted: true, handled: "invite_claimed" }, 202);
@@ -287,6 +309,7 @@ function parseJson(body: ArrayBuffer): Record<string, unknown> | null {
 function getUpdateMetadata(update: Record<string, unknown>): {
   chatId: number | null;
   chatType: string | null;
+  messageId: number | null;
   messageType: string | null;
   senderId: number | null;
   text: string | null;
@@ -299,6 +322,10 @@ function getUpdateMetadata(update: Record<string, unknown>): {
   return {
     chatId: typeof chat?.id === "number" && Number.isSafeInteger(chat.id) ? chat.id : null,
     chatType: typeof chat?.type === "string" ? chat.type : null,
+    messageId:
+      typeof message?.message_id === "number" && Number.isSafeInteger(message.message_id)
+        ? message.message_id
+        : null,
     messageType: message === null ? null : typeof message.text === "string" ? "text" : "message",
     senderId: typeof from?.id === "number" && Number.isSafeInteger(from.id) ? from.id : null,
     text: typeof message?.text === "string" ? message.text : null,

@@ -113,6 +113,35 @@ export async function sendTelegramMessage({
   return { messageId: result.message_id };
 }
 
+export async function deleteTelegramMessage({
+  token,
+  chatId,
+  messageId,
+  fetcher = fetch
+}: {
+  token: string;
+  chatId: number | string;
+  messageId: number;
+  fetcher?: typeof fetch;
+}): Promise<true> {
+  if (!Number.isSafeInteger(messageId) || messageId <= 0) {
+    throw new TypeError("Telegram message ID must be a positive integer");
+  }
+
+  const result = await callTelegramApi({
+    token,
+    method: "deleteMessage",
+    body: { chat_id: chatId, message_id: messageId },
+    fetcher
+  });
+
+  if (result !== true) {
+    throw new TelegramApiError("Telegram deleteMessage response was malformed", null);
+  }
+
+  return true;
+}
+
 async function callTelegramApi({
   token,
   method,

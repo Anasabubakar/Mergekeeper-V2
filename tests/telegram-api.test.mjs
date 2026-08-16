@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  deleteTelegramMessage,
   getTelegramBot,
   sendTelegramMessage,
   setTelegramWebhook,
@@ -68,6 +69,29 @@ test("sends plain text messages", async () => {
     { messageId: 77 }
   );
   assert.deepEqual(await capturedRequest.json(), { chat_id: 6276900263, text: "Status" });
+});
+
+test("deletes an incoming private-chat message", async () => {
+  let capturedRequest;
+  const fetcher = async (input, init) => {
+    capturedRequest = new Request(input, init);
+    return Response.json({ ok: true, result: true });
+  };
+
+  assert.equal(
+    await deleteTelegramMessage({
+      token,
+      chatId: 6276900263,
+      messageId: 45,
+      fetcher
+    }),
+    true
+  );
+  assert.equal(capturedRequest.url, `https://api.telegram.org/bot${token}/deleteMessage`);
+  assert.deepEqual(await capturedRequest.json(), {
+    chat_id: 6276900263,
+    message_id: 45
+  });
 });
 
 test("surfaces Telegram API errors without exposing the token", async () => {
