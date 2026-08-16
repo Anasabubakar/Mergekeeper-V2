@@ -10,5 +10,9 @@
     "deploy:dry-run": "wrangler deploy --dry-run",
     "dev": "wrangler dev",
     "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2",
+    "wrangler": "^4.123.0"
   }
 }
