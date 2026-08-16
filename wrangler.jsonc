@@ -5,10 +5,16 @@
   "compatibility_date": "2026-08-16",
   "compatibility_flags": ["nodejs_compat"],
   "vars": {
-    "GITHUB_APP_ID": "4355710"
+    "GITHUB_APP_ID": "4355710",
+    "TELEGRAM_MAINTAINER_ID": "6276900263"
   },
   "secrets": {
-    "required": ["GITHUB_APP_PRIVATE_KEY", "GITHUB_WEBHOOK_SECRET"]
+    "required": [
+      "GITHUB_APP_PRIVATE_KEY",
+      "GITHUB_WEBHOOK_SECRET",
+      "TELEGRAM_BOT_TOKEN",
+      "TELEGRAM_WEBHOOK_SECRET"
+    ]
   },
   "observability": {
     "enabled": true,

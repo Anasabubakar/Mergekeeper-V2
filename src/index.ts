@@ -1,4 +1,5 @@
 import { handleGitHubWebhook } from "./github/webhook.ts";
+import { handleTelegramWebhook } from "./telegram/webhook.ts";
 
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
@@ -11,6 +12,10 @@ export default {
 
     if (url.pathname === "/webhooks/github") {
       return handleGitHubWebhook(request, env);
+    }
+
+    if (url.pathname === "/webhooks/telegram") {
+      return handleTelegramWebhook(request, env);
     }
 
     if (request.method !== "GET" || url.pathname !== "/health") {
