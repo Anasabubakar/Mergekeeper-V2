@@ -8,7 +8,10 @@ import {
 } from "../src/ai/provider-credentials.ts";
 import {
   clearAiProviderConfig,
+  clearAiProviderSetup,
   configureAiProvider,
+  createAiProviderSetup,
+  findActiveAiProviderSetup,
   getAiProviderStatus,
   loadAiProviderConfig
 } from "../src/db/ai-provider.ts";
@@ -112,6 +115,48 @@ test("rejects provider URLs that would expose credentials over HTTP", async () =
     }),
     /HTTPS/
   );
+});
+
+test("creates, reads, and clears a ten-minute provider setup session", async () => {
+  const now = new Date("2026-08-16T12:00:00.000Z");
+  const database = createDatabase({
+    firstResults: [
+      {
+        base_url: "https://agentrouter.org/v1",
+        model: "gpt-5.6-sol",
+        expires_at: "2026-08-16T12:10:00.000Z"
+      }
+    ],
+    runResults: [result({ changes: 1 }), result({ changes: 1 })]
+  });
+
+  assert.deepEqual(
+    await createAiProviderSetup(
+      database,
+      7,
+      { baseUrl: "https://agentrouter.org/v1/", model: "gpt-5.6-sol" },
+      now
+    ),
+    {
+      baseUrl: "https://agentrouter.org/v1",
+      model: "gpt-5.6-sol",
+      expiresAt: "2026-08-16T12:10:00.000Z"
+    }
+  );
+  assert.deepEqual(database.statements[0].bindings, [
+    7,
+    "https://agentrouter.org/v1",
+    "gpt-5.6-sol",
+    "2026-08-16T12:10:00.000Z"
+  ]);
+  assert.deepEqual(await findActiveAiProviderSetup(database, 7, now), {
+    baseUrl: "https://agentrouter.org/v1",
+    model: "gpt-5.6-sol",
+    expiresAt: "2026-08-16T12:10:00.000Z"
+  });
+  assert.deepEqual(database.statements[1].bindings, [7, "2026-08-16T12:00:00.000Z"]);
+  await clearAiProviderSetup(database, 7);
+  assert.deepEqual(database.statements[2].bindings, [7]);
 });
 
 function createDatabase({ firstResults = [], runResults = [] } = {}) {

@@ -6,6 +6,7 @@ import {
 
 const MAX_BASE_URL_LENGTH = 2048;
 const MAX_MODEL_LENGTH = 256;
+const AI_PROVIDER_SETUP_TTL_MS = 10 * 60 * 1000;
 
 export interface AiProviderConfigInput {
   baseUrl: string;
@@ -25,6 +26,10 @@ export interface AiProviderStatus {
   model: string;
 }
 
+export interface AiProviderSetupSession extends AiProviderStatus {
+  expiresAt: string;
+}
+
 interface AiProviderRow {
   ai_base_url: string | null;
   ai_model: string | null;
@@ -39,8 +44,7 @@ export async function configureAiProvider(
   input: AiProviderConfigInput
 ): Promise<AiProviderStatus | null> {
   assertMaintainerId(maintainerId);
-  const baseUrl = normalizeBaseUrl(input.baseUrl);
-  const model = normalizeModel(input.model);
+  const { baseUrl, model } = normalizeAiProviderDetails(input);
   const apiKey = normalizeApiKey(input.apiKey);
   const encrypted = await encryptProviderApiKey(apiKey, {
     maintainerId,
@@ -73,6 +77,74 @@ export async function configureAiProvider(
   }
 
   return { baseUrl, model };
+}
+
+export async function createAiProviderSetup(
+  database: D1Database,
+  maintainerId: number,
+  input: AiProviderStatus,
+  now = new Date()
+): Promise<AiProviderSetupSession> {
+  assertMaintainerId(maintainerId);
+  assertValidDate(now);
+  const { baseUrl, model } = normalizeAiProviderDetails(input);
+  const expiresAt = new Date(now.getTime() + AI_PROVIDER_SETUP_TTL_MS).toISOString();
+
+  await database
+    .prepare(
+      `INSERT INTO ai_provider_setup_sessions (maintainer_id, base_url, model, expires_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT (maintainer_id) DO UPDATE SET
+         base_url = excluded.base_url,
+         model = excluded.model,
+         expires_at = excluded.expires_at,
+         updated_at = CURRENT_TIMESTAMP`
+    )
+    .bind(maintainerId, baseUrl, model, expiresAt)
+    .run();
+
+  return { baseUrl, model, expiresAt };
+}
+
+export async function findActiveAiProviderSetup(
+  database: D1Database,
+  maintainerId: number,
+  now = new Date()
+): Promise<AiProviderSetupSession | null> {
+  assertMaintainerId(maintainerId);
+  assertValidDate(now);
+
+  const row = await database
+    .prepare(
+      `SELECT base_url, model, expires_at
+       FROM ai_provider_setup_sessions
+       WHERE maintainer_id = ?
+         AND expires_at > ?`
+    )
+    .bind(maintainerId, now.toISOString())
+    .first<{ base_url: string; model: string; expires_at: string }>();
+
+  if (row === null) {
+    return null;
+  }
+
+  return {
+    baseUrl: row.base_url,
+    model: row.model,
+    expiresAt: row.expires_at
+  };
+}
+
+export async function clearAiProviderSetup(
+  database: D1Database,
+  maintainerId: number
+): Promise<void> {
+  assertMaintainerId(maintainerId);
+
+  await database
+    .prepare("DELETE FROM ai_provider_setup_sessions WHERE maintainer_id = ?")
+    .bind(maintainerId)
+    .run();
 }
 
 export async function getAiProviderStatus(
@@ -183,6 +255,13 @@ function hasAiProviderConfiguration(row: AiProviderRow): row is AiProviderRow & 
   return true;
 }
 
+export function normalizeAiProviderDetails(input: AiProviderStatus): AiProviderStatus {
+  return {
+    baseUrl: normalizeBaseUrl(input.baseUrl),
+    model: normalizeModel(input.model)
+  };
+}
+
 function normalizeBaseUrl(value: string): string {
   const candidate = value.trim();
 
@@ -233,5 +312,11 @@ function normalizeApiKey(value: string): string {
 function assertMaintainerId(value: number): void {
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new TypeError("Maintainer ID must be a positive integer");
+  }
+}
+
+function assertValidDate(value: Date): void {
+  if (Number.isNaN(value.getTime())) {
+    throw new TypeError("Date must be valid");
   }
 }
