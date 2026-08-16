@@ -1,0 +1,40 @@
+const JSON_HEADERS = {
+  "content-type": "application/json; charset=utf-8",
+  "cache-control": "no-store"
+} as const;
+
+export default {
+  async fetch(request, env): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (request.method !== "GET" || url.pathname !== "/health") {
+      return Response.json({ error: "not_found" }, { status: 404, headers: JSON_HEADERS });
+    }
+
+    try {
+      const database = await env.DB.prepare("SELECT 1 AS ready").first<{ ready: number }>();
+      await env.KV.get("mergekeeper:v2:health");
+
+      if (database?.ready !== 1) {
+        return Response.json(
+          { name: "MergeKeeper", status: "degraded" },
+          { status: 503, headers: JSON_HEADERS }
+        );
+      }
+
+      return Response.json({ name: "MergeKeeper", status: "ok" }, { headers: JSON_HEADERS });
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          event: "health_check_failed",
+          message: error instanceof Error ? error.message : "unknown_error"
+        })
+      );
+
+      return Response.json(
+        { name: "MergeKeeper", status: "unavailable" },
+        { status: 503, headers: JSON_HEADERS }
+      );
+    }
+  }
+} satisfies ExportedHandler<Env>;

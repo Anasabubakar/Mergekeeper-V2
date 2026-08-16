@@ -1,0 +1,14 @@
+{
+  "name": "mergekeeper-v2",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "cf-typegen": "wrangler types",
+    "check": "npm run cf-typegen && npm run typecheck",
+    "deploy": "wrangler deploy",
+    "deploy:dry-run": "wrangler deploy --dry-run",
+    "dev": "wrangler dev",
+    "typecheck": "tsc --noEmit"
+  }
+}
