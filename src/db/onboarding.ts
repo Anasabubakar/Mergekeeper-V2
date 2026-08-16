@@ -38,6 +38,12 @@ export interface GitHubInstallationRow {
   updated_at: string;
 }
 
+export interface GitHubInstallationOwner {
+  maintainerId: number;
+  telegramUserId: number;
+  installationId: number;
+}
+
 export interface CreatedToken {
   token: string;
   tokenHash: string;
@@ -399,6 +405,38 @@ export async function findInstallationByGitHubId(
     )
     .bind(maintainerId, githubInstallationId)
     .first<GitHubInstallationRow>();
+}
+
+export async function findActiveInstallationOwner(
+  database: D1Database,
+  githubInstallationId: number
+): Promise<GitHubInstallationOwner | null> {
+  assertPositiveSafeInteger(githubInstallationId, "GitHub installation ID");
+
+  const row = await database
+    .prepare(
+      `SELECT gi.maintainer_id, m.telegram_user_id, gi.github_installation_id
+       FROM github_installations gi
+       JOIN maintainers m ON m.id = gi.maintainer_id
+       WHERE gi.github_installation_id = ?
+         AND gi.active = 1`
+    )
+    .bind(githubInstallationId)
+    .first<{
+      maintainer_id: number;
+      telegram_user_id: number;
+      github_installation_id: number;
+    }>();
+
+  if (row === null) {
+    return null;
+  }
+
+  return {
+    maintainerId: numberColumn(row.maintainer_id, "maintainer_id"),
+    telegramUserId: numberColumn(row.telegram_user_id, "telegram_user_id"),
+    installationId: numberColumn(row.github_installation_id, "github_installation_id")
+  };
 }
 
 function createOpaqueToken(): string {

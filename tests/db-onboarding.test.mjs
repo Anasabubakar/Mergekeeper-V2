@@ -6,6 +6,7 @@ import {
   completeGitHubConnection,
   createGitHubConnectionState,
   createMaintainerInvite,
+  findActiveInstallationOwner,
   findActiveGitHubConnectionState,
   findInstallationByGitHubId,
   findMaintainerByTelegramUserId
@@ -211,6 +212,26 @@ test("scopes maintainer and installation lookups", async () => {
   assert.deepEqual(await findInstallationByGitHubId(database, 7, 222333444), installation);
   assert.deepEqual(database.statements[0].bindings, [812345678]);
   assert.deepEqual(database.statements[1].bindings, [7, 222333444]);
+});
+
+test("finds the active maintainer and Telegram owner for a GitHub installation", async () => {
+  const database = createDatabase({
+    firstResults: [
+      {
+        maintainer_id: 7,
+        telegram_user_id: 812345678,
+        github_installation_id: 222333444
+      }
+    ]
+  });
+
+  assert.deepEqual(await findActiveInstallationOwner(database, 222333444), {
+    maintainerId: 7,
+    telegramUserId: 812345678,
+    installationId: 222333444
+  });
+  assert.deepEqual(database.statements[0].bindings, [222333444]);
+  assert.match(database.statements[0].sql, /gi\.active = 1/);
 });
 
 function createDatabase({ firstResults = [], batchResults = [] } = {}) {
