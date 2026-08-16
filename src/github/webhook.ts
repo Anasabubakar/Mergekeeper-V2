@@ -1,7 +1,14 @@
 import { verifyGitHubWebhookSignature } from "./webhook-signature.ts";
 import { findActiveInstallationOwner } from "../db/onboarding.ts";
-import { upsertPullRequestEvent, upsertRepository } from "../db/operations.ts";
+import {
+  findIssueAssignment,
+  upsertPullRequestEvent,
+  upsertRepository
+} from "../db/operations.ts";
+import { determineAssignmentStatus } from "../review/assignment-status.ts";
 import { sendTelegramMessage } from "../telegram/bot-api.ts";
+import { createGitHubInstallationToken } from "./app-auth.ts";
+import { getGitHubIssue } from "./issue-client.ts";
 import { extractLinkedIssueNumbers } from "./linked-issues.ts";
 
 const MAX_GITHUB_PAYLOAD_BYTES = 25 * 1024 * 1024;
@@ -27,9 +34,19 @@ const SUPPORTED_EVENTS = [
 ] as const;
 
 type GitHubWebhookEnv = Pick<Env, "GITHUB_WEBHOOK_SECRET"> &
-  Partial<Pick<Env, "DB" | "KV" | "TELEGRAM_BOT_TOKEN">>;
+  Partial<
+    Pick<
+      Env,
+      | "DB"
+      | "GITHUB_APP_ID"
+      | "GITHUB_APP_PRIVATE_KEY"
+      | "KV"
+      | "TELEGRAM_BOT_TOKEN"
+    >
+  >;
 
 export interface GitHubWebhookDependencies {
+  githubFetcher?: typeof fetch;
   telegramFetcher?: typeof fetch;
   waitUntil?: (promise: Promise<void>) => void;
 }
@@ -96,6 +113,7 @@ export async function handleGitHubWebhook(
       payload,
       env,
       delivery,
+      dependencies.githubFetcher,
       dependencies.telegramFetcher
     ).catch((error: unknown) => {
       console.error(
@@ -121,6 +139,7 @@ async function handlePullRequestEvent(
   payload: Record<string, unknown>,
   env: GitHubWebhookEnv,
   delivery: string,
+  githubFetcher?: typeof fetch,
   telegramFetcher?: typeof fetch
 ): Promise<void> {
   if (payload.action !== "opened" || env.DB === undefined || env.TELEGRAM_BOT_TOKEN === undefined) {
@@ -160,7 +179,7 @@ async function handlePullRequestEvent(
     fullName
   );
 
-  if (linkedIssueNumbers.length < 2) {
+  if (linkedIssueNumbers.length === 0) {
     return;
   }
 
@@ -188,43 +207,126 @@ async function handlePullRequestEvent(
       fullName
     });
 
+    if (linkedIssueNumbers.length > 1) {
+      await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
+        pullRequestId,
+        prNumber: pullRequestNumber,
+        openerHandle,
+        openerGitHubId,
+        status: "multiple_linked_issues",
+        scopeCheckResult: "needs_maintainer_decision",
+        reviewSummary: "Multiple linked issues require maintainer direction before review.",
+        lastDeliveryId: delivery
+      });
+
+      const issueList = linkedIssueNumbers.map((issueNumber) => "#" + issueNumber).join(", ");
+      await sendTelegramMessage({
+        token: env.TELEGRAM_BOT_TOKEN,
+        chatId: installationOwner.telegramUserId,
+        text:
+          "⚠️ Multiple issues — " +
+          fullName +
+          " #" +
+          pullRequestNumber +
+          "\nLinked issues: " +
+          issueList +
+          "\nOpened by: " +
+          openerHandle +
+          "\nYour call — reply with the issue number to review against.",
+        fetcher: telegramFetcher
+      });
+
+      await completeDelivery(env.KV, deliveryKey);
+      return;
+    }
+
+    if (env.GITHUB_APP_ID === undefined || env.GITHUB_APP_PRIVATE_KEY === undefined) {
+      throw new Error("GitHub App authentication is unavailable");
+    }
+
+    const issueNumber = linkedIssueNumbers[0];
+    const installationToken = await createGitHubInstallationToken({
+      appId: env.GITHUB_APP_ID,
+      installationId,
+      privateKey: env.GITHUB_APP_PRIVATE_KEY,
+      fetcher: githubFetcher
+    });
+    const issue = await getGitHubIssue({
+      owner,
+      repository: name,
+      issueNumber,
+      token: installationToken.token,
+      fetcher: githubFetcher
+    });
+
+    if (issue === null) {
+      await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
+        pullRequestId,
+        prNumber: pullRequestNumber,
+        linkedIssueNumber: issueNumber,
+        openerHandle,
+        openerGitHubId,
+        status: "linked_issue_unresolved",
+        scopeCheckResult: "reference_is_pull_request",
+        reviewSummary: "The linked number resolves to a pull request, not an issue.",
+        lastDeliveryId: delivery
+      });
+      await completeDelivery(env.KV, deliveryKey);
+      return;
+    }
+
+    const assignment = await findIssueAssignment(
+      env.DB,
+      installationOwner.maintainerId,
+      repositoryRow.id,
+      issue.number
+    );
+    const assignmentStatus = determineAssignmentStatus(
+      assignment,
+      openerHandle,
+      openerGitHubId
+    );
+
     await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
       pullRequestId,
       prNumber: pullRequestNumber,
+      linkedIssueId: issue.id,
+      linkedIssueNumber: issue.number,
       openerHandle,
       openerGitHubId,
-      status: "multiple_linked_issues",
-      scopeCheckResult: "needs_maintainer_decision",
-      reviewSummary: "Multiple linked issues require maintainer direction before review.",
+      status: "awaiting_review",
+      scopeCheckResult: "pending",
+      assignmentStatus,
       lastDeliveryId: delivery
     });
 
-    const issueList = linkedIssueNumbers.map((issueNumber) => "#" + issueNumber).join(", ");
     await sendTelegramMessage({
       token: env.TELEGRAM_BOT_TOKEN,
       chatId: installationOwner.telegramUserId,
       text:
-        "⚠️ Multiple issues — " +
+        " New PR \u2014 " +
         fullName +
-        " #" +
-        pullRequestNumber +
-        "\nLinked issues: " +
-        issueList +
+        "\nIssue: #" +
+        issue.number +
+        " \u2014 " +
+        issue.title +
         "\nOpened by: " +
-        openerHandle +
-        "\nYour call — reply with the issue number to review against.",
+        openerHandle,
       fetcher: telegramFetcher
     });
-
-    if (env.KV !== undefined) {
-      await env.KV.put(deliveryKey, "completed", { expirationTtl: 7 * 24 * 60 * 60 });
-    }
+    await completeDelivery(env.KV, deliveryKey);
   } catch (error) {
     if (env.KV !== undefined) {
       await env.KV.delete(deliveryKey);
     }
 
     throw error;
+  }
+}
+
+async function completeDelivery(kv: KVNamespace | undefined, deliveryKey: string): Promise<void> {
+  if (kv !== undefined) {
+    await kv.put(deliveryKey, "completed", { expirationTtl: 7 * 24 * 60 * 60 });
   }
 }
 

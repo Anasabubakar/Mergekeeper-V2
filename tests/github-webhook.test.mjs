@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHmac, generateKeyPairSync } from "node:crypto";
 import test from "node:test";
 
 import { handleGitHubWebhook } from "../src/github/webhook.ts";
 
 const secret = "test-webhook-secret-with-enough-entropy";
+const { privateKey } = generateKeyPairSync("rsa", {
+  modulusLength: 2048,
+  privateKeyEncoding: { format: "pem", type: "pkcs1" },
+  publicKeyEncoding: { format: "pem", type: "spki" }
+});
 const payload = JSON.stringify({
   action: "opened",
   installation: { id: 154187830 },
@@ -115,6 +120,154 @@ test("does not send the multiple-issue alert twice for one GitHub delivery", asy
   );
 });
 
+test("validates one linked issue, persists assignment state, and sends the new-PR notice", async () => {
+  const database = createDatabase([
+    {
+      maintainer_id: 7,
+      telegram_user_id: 812345678,
+      github_installation_id: 222333444
+    },
+    { id: 19 },
+    { assignee_handle: "@OctoCat", assignee_github_id: 12345 },
+    { id: 23 }
+  ]);
+  const kv = createKv();
+  let telegramRequest;
+  let background;
+
+  const response = await handleGitHubWebhook(
+    createRequest(createSingleIssuePayload()),
+    {
+      DB: database,
+      GITHUB_APP_ID: "4355710",
+      GITHUB_APP_PRIVATE_KEY: privateKey,
+      GITHUB_WEBHOOK_SECRET: secret,
+      KV: kv,
+      TELEGRAM_BOT_TOKEN: "1234567890:telegram-test-token"
+    },
+    {
+      githubFetcher: async (input, init) => {
+        const request = new Request(input, init);
+
+        if (request.url.endsWith("/access_tokens")) {
+          return Response.json(
+            {
+              token: "ghs_example-installation-token",
+              expires_at: "2026-08-16T13:00:00Z"
+            },
+            { status: 201 }
+          );
+        }
+
+        return Response.json({
+          id: 998877,
+          number: 42,
+          title: "Keep review state across webhook deliveries",
+          body: "Persist review context in D1.",
+          state: "open",
+          html_url: "https://github.com/example-org/example-repo/issues/42"
+        });
+      },
+      telegramFetcher: async (input, init) => {
+        telegramRequest = new Request(input, init);
+        return Response.json({ ok: true, result: { message_id: 82 } });
+      },
+      waitUntil: (promise) => {
+        background = promise;
+      }
+    }
+  );
+
+  assert.equal(response.status, 202);
+  await background;
+  assert.deepEqual(await telegramRequest.json(), {
+    chat_id: 812345678,
+    text: [
+      " New PR — example-org/example-repo",
+      "Issue: #42 — Keep review state across webhook deliveries",
+      "Opened by: octocat"
+    ].join("\n")
+  });
+
+  const prInsert = database.statements.find((statement) =>
+    statement.sql.includes("INSERT INTO pr_events")
+  );
+  assert.equal(prInsert.bindings[4], 998877);
+  assert.equal(prInsert.bindings[5], 42);
+  assert.equal(prInsert.bindings[8], "awaiting_review");
+  assert.equal(prInsert.bindings[10], "pending");
+  assert.equal(prInsert.bindings[12], "assigned_match");
+  assert.equal(kv.values.get("github:delivery:delivery-123"), "completed");
+});
+
+test("does not review or notify when the linked number is another pull request", async () => {
+  const database = createDatabase([
+    {
+      maintainer_id: 7,
+      telegram_user_id: 812345678,
+      github_installation_id: 222333444
+    },
+    { id: 19 },
+    { id: 23 }
+  ]);
+  const kv = createKv();
+  let telegramCalls = 0;
+
+  const response = await handleGitHubWebhook(
+    createRequest(createSingleIssuePayload()),
+    {
+      DB: database,
+      GITHUB_APP_ID: "4355710",
+      GITHUB_APP_PRIVATE_KEY: privateKey,
+      GITHUB_WEBHOOK_SECRET: secret,
+      KV: kv,
+      TELEGRAM_BOT_TOKEN: "1234567890:telegram-test-token"
+    },
+    {
+      githubFetcher: async (input, init) => {
+        const request = new Request(input, init);
+
+        if (request.url.endsWith("/access_tokens")) {
+          return Response.json(
+            {
+              token: "ghs_example-installation-token",
+              expires_at: "2026-08-16T13:00:00Z"
+            },
+            { status: 201 }
+          );
+        }
+
+        return Response.json({
+          id: 998877,
+          number: 42,
+          title: "Another pull request",
+          body: null,
+          state: "open",
+          html_url: "https://github.com/example-org/example-repo/pull/42",
+          pull_request: {
+            url: "https://api.github.com/repos/example-org/example-repo/pulls/42"
+          }
+        });
+      },
+      telegramFetcher: async () => {
+        telegramCalls += 1;
+        return Response.json({ ok: true, result: { message_id: 82 } });
+      }
+    }
+  );
+
+  assert.equal(response.status, 202);
+  assert.equal(telegramCalls, 0);
+
+  const prInsert = database.statements.find((statement) =>
+    statement.sql.includes("INSERT INTO pr_events")
+  );
+  assert.equal(prInsert.bindings[5], 42);
+  assert.equal(prInsert.bindings[8], "linked_issue_unresolved");
+  assert.equal(prInsert.bindings[10], "reference_is_pull_request");
+  assert.equal(kv.values.get("github:delivery:delivery-123"), "completed");
+});
+
 test("rejects a request with an invalid signature", async () => {
   const request = createRequest(payload, { "x-hub-signature-256": `sha256=${"0".repeat(64)}` });
   const response = await handleGitHubWebhook(request, { GITHUB_WEBHOOK_SECRET: secret });
@@ -202,6 +355,25 @@ function createMultiIssuePayload() {
       id: 777888,
       number: 73,
       body: "Fixes #42 and resolves example-org/example-repo#57.",
+      user: { id: 12345, login: "octocat" }
+    }
+  });
+}
+
+function createSingleIssuePayload() {
+  return JSON.stringify({
+    action: "opened",
+    installation: { id: 222333444 },
+    repository: {
+      id: 987654,
+      full_name: "example-org/example-repo",
+      name: "example-repo",
+      owner: { login: "example-org" }
+    },
+    pull_request: {
+      id: 777888,
+      number: 73,
+      body: "Fixes #42.",
       user: { id: 12345, login: "octocat" }
     }
   });
