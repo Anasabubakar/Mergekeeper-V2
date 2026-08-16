@@ -61,6 +61,11 @@ export interface CompletedGitHubConnection {
   installation: GitHubInstallationRow;
 }
 
+export interface ActiveGitHubConnectionState {
+  maintainerId: number;
+  expiresAt: string;
+}
+
 export async function findMaintainerByTelegramUserId(
   database: D1Database,
   telegramUserId: number
@@ -139,10 +144,17 @@ export async function claimMaintainerInvite(
     database
       .prepare(
         `INSERT INTO maintainers (telegram_user_id)
-         VALUES (?)
+         SELECT ?
+         WHERE EXISTS (
+           SELECT 1
+           FROM maintainer_invites
+           WHERE token_hash = ?
+             AND claimed_at IS NULL
+             AND expires_at > ?
+         )
          ON CONFLICT (telegram_user_id) DO NOTHING`
       )
-      .bind(telegramUserId),
+      .bind(telegramUserId, tokenHash, nowIso),
     database
       .prepare(
         `UPDATE maintainer_invites
@@ -237,6 +249,35 @@ export async function createGitHubConnectionState(
     .run();
 
   return { token, tokenHash, expiresAt };
+}
+
+export async function findActiveGitHubConnectionState(
+  database: D1Database,
+  stateToken: string,
+  now = new Date()
+): Promise<ActiveGitHubConnectionState | null> {
+  assertOpaqueToken(stateToken);
+  assertValidDate(now);
+
+  const row = await database
+    .prepare(
+      `SELECT maintainer_id, expires_at
+       FROM github_connection_states
+       WHERE state_hash = ?
+         AND consumed_at IS NULL
+         AND expires_at > ?`
+    )
+    .bind(hashToken(stateToken), now.toISOString())
+    .first<{ maintainer_id: number; expires_at: string }>();
+
+  if (row === null) {
+    return null;
+  }
+
+  return {
+    maintainerId: numberColumn(row.maintainer_id, "maintainer_id"),
+    expiresAt: stringColumn(row.expires_at, "expires_at")
+  };
 }
 
 export async function completeGitHubConnection(

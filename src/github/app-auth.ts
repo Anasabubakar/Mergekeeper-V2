@@ -22,9 +22,24 @@ type CreateGitHubInstallationTokenInput = {
   now?: Date;
 };
 
+type GetGitHubInstallationInput = {
+  appId: string;
+  installationId: number;
+  privateKey: string;
+  fetcher?: typeof fetch;
+  now?: Date;
+};
+
 export type GitHubInstallationToken = {
   token: string;
   expiresAt: string;
+};
+
+export type GitHubInstallation = {
+  id: number;
+  accountId: number;
+  accountLogin: string;
+  accountType: string;
 };
 
 export class GitHubApiError extends Error {
@@ -116,6 +131,68 @@ export async function createGitHubInstallationToken({
   }
 
   return { token: payload.token, expiresAt: payload.expires_at };
+}
+
+export async function getGitHubInstallation({
+  appId,
+  installationId,
+  privateKey,
+  fetcher = fetch,
+  now = new Date()
+}: GetGitHubInstallationInput): Promise<GitHubInstallation> {
+  if (!Number.isSafeInteger(installationId) || installationId <= 0) {
+    throw new TypeError("GitHub installation ID must be a positive integer");
+  }
+
+  const appJwt = createGitHubAppJwt({ appId, privateKey, now });
+  const response = await fetcher(`${GITHUB_API_URL}/app/installations/${installationId}`, {
+    method: "GET",
+    headers: {
+      accept: "application/vnd.github+json",
+      authorization: `Bearer ${appJwt}`,
+      "user-agent": GITHUB_USER_AGENT,
+      "x-github-api-version": GITHUB_API_VERSION
+    }
+  });
+  const payload = await readJsonResponse(response);
+
+  if (!response.ok) {
+    const detail = typeof payload?.message === "string" ? `: ${payload.message}` : "";
+
+    throw new GitHubApiError(
+      `GitHub installation lookup failed with ${response.status}${detail}`,
+      response.status,
+      response.headers.get("x-github-request-id")
+    );
+  }
+
+  const account = isRecord(payload?.account) ? payload.account : null;
+
+  if (
+    payload === null ||
+    payload.id !== installationId ||
+    account === null ||
+    typeof account.id !== "number" ||
+    !Number.isSafeInteger(account.id) ||
+    account.id <= 0 ||
+    typeof account.login !== "string" ||
+    account.login.length === 0 ||
+    typeof account.type !== "string" ||
+    account.type.length === 0
+  ) {
+    throw new GitHubApiError(
+      "GitHub installation lookup response was malformed",
+      response.status,
+      response.headers.get("x-github-request-id")
+    );
+  }
+
+  return {
+    id: installationId,
+    accountId: account.id,
+    accountLogin: account.login,
+    accountType: account.type
+  };
 }
 
 function parseAppId(appId: string): number {

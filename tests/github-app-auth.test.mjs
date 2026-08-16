@@ -6,6 +6,7 @@ import test from "node:test";
 import {
   createGitHubAppJwt,
   createGitHubInstallationToken,
+  getGitHubInstallation,
   GitHubApiError
 } from "../src/github/app-auth.ts";
 
@@ -114,6 +115,57 @@ test("rejects malformed successful responses", async () => {
   await assert.rejects(
     createGitHubInstallationToken({ appId, installationId, privateKey, fetcher, now }),
     /response was malformed/
+  );
+});
+
+test("authenticates and reads a GitHub App installation", async () => {
+  let capturedRequest;
+  const fetcher = async (input, init) => {
+    capturedRequest = new Request(input, init);
+    return Response.json({
+      id: installationId,
+      account: {
+        id: 123456,
+        login: "K1NGD4VID",
+        type: "User"
+      }
+    });
+  };
+
+  const result = await getGitHubInstallation({
+    appId,
+    installationId,
+    privateKey,
+    fetcher,
+    now
+  });
+
+  assert.deepEqual(result, {
+    id: installationId,
+    accountId: 123456,
+    accountLogin: "K1NGD4VID",
+    accountType: "User"
+  });
+  assert.equal(capturedRequest.method, "GET");
+  assert.equal(capturedRequest.url, `https://api.github.com/app/installations/${installationId}`);
+  assert.match(capturedRequest.headers.get("authorization"), /^Bearer /);
+});
+
+test("rejects an installation lookup not owned by the GitHub App", async () => {
+  const fetcher = async () =>
+    Response.json(
+      { message: "Not Found" },
+      { status: 404, headers: { "x-github-request-id": "request-installation" } }
+    );
+
+  await assert.rejects(
+    getGitHubInstallation({ appId, installationId, privateKey, fetcher, now }),
+    (error) => {
+      assert.equal(error instanceof GitHubApiError, true);
+      assert.equal(error.status, 404);
+      assert.equal(error.requestId, "request-installation");
+      return true;
+    }
   );
 });
 

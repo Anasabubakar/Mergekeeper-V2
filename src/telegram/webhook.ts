@@ -1,8 +1,16 @@
-import { Buffer } from "node:buffer";
 import { createHash, timingSafeEqual } from "node:crypto";
+
+import {
+  claimMaintainerInvite,
+  createGitHubConnectionState,
+  createMaintainerInvite,
+  findMaintainerByTelegramUserId
+} from "../db/onboarding.ts";
+import { sendTelegramMessage } from "./bot-api.ts";
 
 const MAX_TELEGRAM_PAYLOAD_BYTES = 1024 * 1024;
 const TELEGRAM_SECRET_HEADER = "x-telegram-bot-api-secret-token";
+const INVITE_PREFIX = "invite_";
 const JSON_HEADERS = {
   "cache-control": "no-store",
   "content-type": "application/json; charset=utf-8"
@@ -10,12 +18,23 @@ const JSON_HEADERS = {
 
 type TelegramWebhookEnv = Pick<
   Env,
-  "TELEGRAM_MAINTAINER_ID" | "TELEGRAM_WEBHOOK_SECRET"
+  | "DB"
+  | "GITHUB_APP_SLUG"
+  | "TELEGRAM_BOT_TOKEN"
+  | "TELEGRAM_BOT_USERNAME"
+  | "TELEGRAM_MAINTAINER_ID"
+  | "TELEGRAM_WEBHOOK_SECRET"
 >;
+
+export interface TelegramWebhookDependencies {
+  now?: Date;
+  telegramFetcher?: typeof fetch;
+}
 
 export async function handleTelegramWebhook(
   request: Request,
-  env: TelegramWebhookEnv
+  env: TelegramWebhookEnv,
+  dependencies: TelegramWebhookDependencies = {}
 ): Promise<Response> {
   if (request.method !== "POST") {
     return jsonResponse({ error: "method_not_allowed" }, 405, { allow: "POST" });
@@ -38,24 +57,164 @@ export async function handleTelegramWebhook(
   }
 
   const metadata = getUpdateMetadata(update);
-  const authorized = metadata.senderId === parseTelegramUserId(env.TELEGRAM_MAINTAINER_ID);
-
   console.log(
     JSON.stringify({
       log: "telegram_webhook_received",
-      authorized,
       chatId: metadata.chatId,
+      chatType: metadata.chatType,
       messageType: metadata.messageType,
       senderId: metadata.senderId,
       updateId: metadata.updateId
     })
   );
 
-  if (!authorized) {
-    return jsonResponse({ accepted: true, ignored: "unauthorized_sender" }, 200);
+  if (
+    metadata.chatType !== "private" ||
+    metadata.senderId === null ||
+    metadata.chatId === null ||
+    metadata.chatId !== metadata.senderId
+  ) {
+    return jsonResponse({ accepted: true, ignored: "non_private_chat" }, 200);
   }
 
-  return jsonResponse({ accepted: true, updateId: metadata.updateId }, 202);
+  const now = dependencies.now ?? new Date();
+  const command = parseCommand(metadata.text);
+
+  try {
+    const maintainer = await findMaintainerByTelegramUserId(env.DB, metadata.senderId);
+
+    if (maintainer === null) {
+      return handleUnclaimedTelegramUser({
+        command,
+        database: env.DB,
+        fetcher: dependencies.telegramFetcher,
+        now,
+        senderId: metadata.senderId,
+        token: env.TELEGRAM_BOT_TOKEN,
+        username: env.TELEGRAM_BOT_USERNAME,
+        chatId: metadata.chatId
+      });
+    }
+
+    if (command?.name === "invite") {
+      if (String(maintainer.telegram_user_id) !== env.TELEGRAM_MAINTAINER_ID) {
+        await sendTelegramMessage({
+          token: env.TELEGRAM_BOT_TOKEN,
+          chatId: metadata.chatId,
+          text: "Only the root maintainer can create invites.",
+          fetcher: dependencies.telegramFetcher
+        });
+        return jsonResponse({ accepted: true, handled: "invite_denied" }, 202);
+      }
+
+      const invite = await createMaintainerInvite(env.DB, maintainer.id, now);
+      const link = `https://t.me/${env.TELEGRAM_BOT_USERNAME}?start=${INVITE_PREFIX}${invite.token}`;
+      await sendTelegramMessage({
+        token: env.TELEGRAM_BOT_TOKEN,
+        chatId: metadata.chatId,
+        text: `Invite link (valid for 24 hours):\n${link}`,
+        fetcher: dependencies.telegramFetcher
+      });
+      return jsonResponse({ accepted: true, handled: "invite_created" }, 202);
+    }
+
+    if (command?.name === "connect") {
+      const state = await createGitHubConnectionState(env.DB, maintainer.id, now);
+      const githubUrl = new URL(
+        `https://github.com/apps/${encodeURIComponent(env.GITHUB_APP_SLUG)}/installations/new`
+      );
+      githubUrl.searchParams.set("state", state.token);
+      await sendTelegramMessage({
+        token: env.TELEGRAM_BOT_TOKEN,
+        chatId: metadata.chatId,
+        text: `Connect GitHub installation (valid for 10 minutes):\n${githubUrl}`,
+        fetcher: dependencies.telegramFetcher
+      });
+      return jsonResponse({ accepted: true, handled: "connect_created" }, 202);
+    }
+
+    return jsonResponse({ accepted: true, handled: command?.name ?? "message" }, 202);
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        event: "telegram_command_failed",
+        command: command?.name ?? null,
+        senderId: metadata.senderId,
+        message: error instanceof Error ? error.message : "unknown_error"
+      })
+    );
+    return jsonResponse({ error: "command_failed" }, 500);
+  }
+}
+
+async function handleUnclaimedTelegramUser({
+  command,
+  database,
+  fetcher,
+  now,
+  senderId,
+  token,
+  username,
+  chatId
+}: {
+  command: TelegramCommand | null;
+  database: D1Database;
+  fetcher?: typeof fetch;
+  now: Date;
+  senderId: number;
+  token: string;
+  username: string;
+  chatId: number;
+}): Promise<Response> {
+  const inviteToken = getInviteToken(command);
+
+  if (inviteToken === null) {
+    return jsonResponse({ accepted: true, ignored: "uninvited_user" }, 200);
+  }
+
+  const claimed = await claimMaintainerInvite(database, inviteToken, senderId, now);
+
+  if (claimed === null) {
+    return jsonResponse({ accepted: true, ignored: "invalid_or_expired_invite" }, 200);
+  }
+
+  await sendTelegramMessage({
+    token,
+    chatId,
+    text: `Connected to ${username}. Use /connect to link a GitHub installation.`,
+    fetcher
+  });
+  return jsonResponse({ accepted: true, handled: "invite_claimed" }, 202);
+}
+
+function getInviteToken(command: TelegramCommand | null): string | null {
+  if (command?.name !== "start" || command.argument === null) {
+    return null;
+  }
+
+  const token = command.argument.startsWith(INVITE_PREFIX)
+    ? command.argument.slice(INVITE_PREFIX.length)
+    : null;
+  return token !== null && /^[A-Za-z0-9_-]{43}$/.test(token) ? token : null;
+}
+
+function parseCommand(text: string | null): TelegramCommand | null {
+  if (text === null) {
+    return null;
+  }
+
+  const match = /^\/([A-Za-z0-9_]{1,32})(?:@[A-Za-z0-9_]{1,32})?(?:\s+([\s\S]*))?$/.exec(
+    text.trim()
+  );
+
+  if (match === null) {
+    return null;
+  }
+
+  return {
+    name: match[1].toLowerCase(),
+    argument: match[2]?.trim() || null
+  };
 }
 
 function hasValidSecret(actual: string | null, expected: string): boolean {
@@ -67,15 +226,6 @@ function hasValidSecret(actual: string | null, expected: string): boolean {
   const expectedDigest = createHash("sha256").update(expected).digest();
 
   return timingSafeEqual(actualDigest, expectedDigest);
-}
-
-function parseTelegramUserId(value: string): number | null {
-  if (!/^[1-9][0-9]*$/.test(value)) {
-    return null;
-  }
-
-  const parsed = Number(value);
-  return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
 async function readRequestBody(request: Request, limit: number): Promise<ArrayBuffer | null> {
@@ -136,8 +286,10 @@ function parseJson(body: ArrayBuffer): Record<string, unknown> | null {
 
 function getUpdateMetadata(update: Record<string, unknown>): {
   chatId: number | null;
+  chatType: string | null;
   messageType: string | null;
   senderId: number | null;
+  text: string | null;
   updateId: number | null;
 } {
   const message = isRecord(update.message) ? update.message : null;
@@ -146,8 +298,10 @@ function getUpdateMetadata(update: Record<string, unknown>): {
 
   return {
     chatId: typeof chat?.id === "number" && Number.isSafeInteger(chat.id) ? chat.id : null,
+    chatType: typeof chat?.type === "string" ? chat.type : null,
     messageType: message === null ? null : typeof message.text === "string" ? "text" : "message",
     senderId: typeof from?.id === "number" && Number.isSafeInteger(from.id) ? from.id : null,
+    text: typeof message?.text === "string" ? message.text : null,
     updateId:
       typeof update.update_id === "number" && Number.isSafeInteger(update.update_id)
         ? update.update_id
@@ -168,4 +322,9 @@ function jsonResponse(
     status,
     headers: { ...JSON_HEADERS, ...headers }
   });
+}
+
+interface TelegramCommand {
+  name: string;
+  argument: string | null;
 }

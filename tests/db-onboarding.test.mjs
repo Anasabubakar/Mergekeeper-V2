@@ -6,6 +6,7 @@ import {
   completeGitHubConnection,
   createGitHubConnectionState,
   createMaintainerInvite,
+  findActiveGitHubConnectionState,
   findInstallationByGitHubId,
   findMaintainerByTelegramUserId
 } from "../src/db/onboarding.ts";
@@ -68,6 +69,11 @@ test("claims an invite and returns the tenant maintainer", async () => {
   assert.equal(claimed?.invite.claimed_by_maintainer_id, 7);
   assert.equal(database.batches.length, 1);
   assert.equal(database.batches[0].length, 3);
+  assert.deepEqual(database.batches[0][0].bindings, [
+    812345678,
+    database.batches[0][1].bindings[2],
+    "2026-08-16T12:00:00.000Z"
+  ]);
 });
 
 test("returns null when an invite was expired or already claimed", async () => {
@@ -85,6 +91,7 @@ test("returns null when an invite was expired or already claimed", async () => {
   );
 
   assert.equal(claimed, null);
+  assert.match(database.batches[0][0].sql, /WHERE EXISTS/);
 });
 
 test("creates a 10-minute single-use GitHub connection state", async () => {
@@ -96,6 +103,22 @@ test("creates a 10-minute single-use GitHub connection state", async () => {
   assert.equal(state.expiresAt, "2026-08-16T12:10:00.000Z");
   assert.equal(database.statements[0].bindings[0], state.tokenHash);
   assert.equal(database.statements[0].bindings.includes(state.token), false);
+});
+
+test("finds an active connection state by its hash", async () => {
+  const database = createDatabase({
+    firstResults: [{ maintainer_id: 7, expires_at: "2026-08-16T12:10:00.000Z" }]
+  });
+
+  const active = await findActiveGitHubConnectionState(database, "E".repeat(43), now);
+
+  assert.deepEqual(active, {
+    maintainerId: 7,
+    expiresAt: "2026-08-16T12:10:00.000Z"
+  });
+  assert.match(database.statements[0].bindings[0], /^[a-f0-9]{64}$/);
+  assert.notEqual(database.statements[0].bindings[0], "E".repeat(43));
+  assert.equal(database.statements[0].bindings[1], "2026-08-16T12:00:00.000Z");
 });
 
 test("atomically records an installation and consumes its state", async () => {

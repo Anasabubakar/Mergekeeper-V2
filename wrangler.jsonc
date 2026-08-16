@@ -6,7 +6,9 @@
   "compatibility_flags": ["nodejs_compat"],
   "vars": {
     "GITHUB_APP_ID": "4355710",
-    "TELEGRAM_MAINTAINER_ID": "6276900263"
+    "GITHUB_APP_SLUG": "mergekeeper",
+    "TELEGRAM_MAINTAINER_ID": "6276900263",
+    "TELEGRAM_BOT_USERNAME": "MergeKeeperBot"
   },
   "secrets": {
     "required": [
