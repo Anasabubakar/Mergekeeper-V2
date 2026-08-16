@@ -1,0 +1,256 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  addAgentMemory,
+  findIssueAssignment,
+  findPullRequestEvent,
+  findRepositoryByFullName,
+  listAgentMemory,
+  updateRepositoryConfig,
+  upsertIssueAssignment,
+  upsertPullRequestEvent,
+  upsertRepository
+} from "../src/db/operations.ts";
+
+const repository = {
+  id: 4,
+  maintainer_id: 1,
+  github_repository_id: 987654,
+  github_installation_id: 154187830,
+  owner: "K1NGD4VID",
+  name: "Mergekeeper-V2",
+  full_name: "K1NGD4VID/Mergekeeper-V2",
+  merge_permission: 0,
+  review_strictness: null,
+  custom_guidance: null,
+  connected_mcp_json: "[]",
+  active: 1,
+  created_at: "2026-08-16 12:00:00",
+  updated_at: "2026-08-16 12:00:00"
+};
+
+test("upserts repository metadata without overwriting maintainer config", async () => {
+  const database = createDatabase({ firstResults: [repository] });
+
+  const result = await upsertRepository(database, 1, {
+    repositoryId: 987654,
+    installationId: 154187830,
+    owner: "K1NGD4VID",
+    name: "Mergekeeper-V2",
+    fullName: "K1NGD4VID/Mergekeeper-V2"
+  });
+
+  assert.deepEqual(result, repository);
+  assert.equal(database.statements[0].sql.includes("merge_permission ="), false);
+  assert.deepEqual(database.statements[0].bindings, [
+    1,
+    987654,
+    154187830,
+    "K1NGD4VID",
+    "Mergekeeper-V2",
+    "K1NGD4VID/Mergekeeper-V2"
+  ]);
+  assert.deepEqual(database.statements[1].bindings, [1, 987654]);
+});
+
+test("updates repository review settings within a maintainer scope", async () => {
+  const configured = {
+    ...repository,
+    merge_permission: 1,
+    review_strictness: "strict",
+    custom_guidance: "Require regression tests"
+  };
+  const database = createDatabase({ firstResults: [configured] });
+
+  const result = await updateRepositoryConfig(database, 1, 987654, {
+    mergePermission: true,
+    reviewStrictness: "strict",
+    customGuidance: "Require regression tests"
+  });
+
+  assert.deepEqual(result, configured);
+  assert.deepEqual(database.statements[0].bindings, [
+    1,
+    "strict",
+    "Require regression tests",
+    1,
+    987654
+  ]);
+});
+
+test("uses tenant scope when finding a repository by full name", async () => {
+  const database = createDatabase({ firstResults: [repository] });
+
+  assert.deepEqual(
+    await findRepositoryByFullName(database, 1, "K1NGD4VID/Mergekeeper-V2"),
+    repository
+  );
+  assert.deepEqual(database.statements[0].bindings, [1, "K1NGD4VID/Mergekeeper-V2"]);
+});
+
+test("upserts and reads Telegram assignment memory by tenant and repo", async () => {
+  const assignment = {
+    id: 11,
+    maintainer_id: 1,
+    repo_id: 4,
+    github_issue_id: 456789,
+    issue_number: 42,
+    assignee_handle: "contributor",
+    assignee_github_id: 8765,
+    source: "telegram",
+    created_at: "2026-08-16 12:00:00",
+    updated_at: "2026-08-16 12:00:00"
+  };
+  const database = createDatabase({ firstResults: [assignment, assignment] });
+
+  assert.deepEqual(
+    await upsertIssueAssignment(database, 1, 4, {
+      githubIssueId: 456789,
+      issueNumber: 42,
+      assigneeHandle: "contributor",
+      assigneeGitHubId: 8765
+    }),
+    assignment
+  );
+  assert.deepEqual(await findIssueAssignment(database, 1, 4, 42), assignment);
+  assert.deepEqual(database.statements[0].bindings, [
+    1,
+    4,
+    456789,
+    42,
+    "contributor",
+    8765
+  ]);
+  assert.deepEqual(database.statements[2].bindings, [1, 4, 42]);
+});
+
+test("persists and reads complete PR review state within a tenant", async () => {
+  const event = {
+    id: 15,
+    maintainer_id: 1,
+    repo_id: 4,
+    github_pull_request_id: 777888,
+    pr_number: 31,
+    linked_issue_id: 456789,
+    linked_issue_number: 42,
+    opener_handle: "contributor",
+    opener_github_id: 8765,
+    status: "reviewed",
+    ci_status: "passing",
+    scope_check_result: "in_scope",
+    review_summary: "Clean",
+    assignment_status: "assigned",
+    last_reviewed_head_sha: "abc123",
+    last_delivery_id: "delivery-1",
+    created_at: "2026-08-16 12:00:00",
+    updated_at: "2026-08-16 12:00:00"
+  };
+  const database = createDatabase({ firstResults: [event, event] });
+
+  assert.deepEqual(
+    await upsertPullRequestEvent(database, 1, 4, {
+      pullRequestId: 777888,
+      prNumber: 31,
+      linkedIssueId: 456789,
+      linkedIssueNumber: 42,
+      openerHandle: "contributor",
+      openerGitHubId: 8765,
+      status: "reviewed",
+      ciStatus: "passing",
+      scopeCheckResult: "in_scope",
+      reviewSummary: "Clean",
+      assignmentStatus: "assigned",
+      lastReviewedHeadSha: "abc123",
+      lastDeliveryId: "delivery-1"
+    }),
+    event
+  );
+  assert.deepEqual(await findPullRequestEvent(database, 1, 4, 777888), event);
+  assert.deepEqual(database.statements[2].bindings, [1, 4, 777888]);
+});
+
+test("adds and lists durable repository memory", async () => {
+  const memories = [
+    {
+      id: 21,
+      maintainer_id: 1,
+      repo_id: 4,
+      memory_kind: "convention",
+      content: "Tests accompany behavior changes.",
+      source: "telegram",
+      source_ref: "update:9001",
+      embedding_ref: null,
+      created_at: "2026-08-16 12:00:00",
+      updated_at: "2026-08-16 12:00:00"
+    }
+  ];
+  const database = createDatabase({
+    runResults: [result({ changes: 1, lastRowId: 21 })],
+    allResults: [result({ results: memories })]
+  });
+
+  assert.equal(
+    await addAgentMemory(database, 1, 4, {
+      memoryKind: "convention",
+      content: "Tests accompany behavior changes.",
+      source: "telegram",
+      sourceRef: "update:9001"
+    }),
+    21
+  );
+  assert.deepEqual(await listAgentMemory(database, 1, 4, "convention", 25), memories);
+  assert.deepEqual(database.statements[1].bindings, [1, 4, "convention", 25]);
+});
+
+test("rejects unbounded memory reads", async () => {
+  const database = createDatabase();
+
+  await assert.rejects(listAgentMemory(database, 1, 4, undefined, 1001), /between 1 and 1000/);
+});
+
+function createDatabase({ firstResults = [], runResults = [], allResults = [] } = {}) {
+  const database = {
+    statements: [],
+    prepare(sql) {
+      const statement = {
+        sql,
+        bindings: [],
+        bind(...bindings) {
+          this.bindings = bindings;
+          return this;
+        },
+        async first() {
+          return firstResults.shift() ?? null;
+        },
+        async run() {
+          return runResults.shift() ?? result({ changes: 1 });
+        },
+        async all() {
+          return allResults.shift() ?? result({ results: [] });
+        }
+      };
+
+      database.statements.push(statement);
+      return statement;
+    }
+  };
+
+  return database;
+}
+
+function result({ changes = 0, lastRowId = 0, results = [] } = {}) {
+  return {
+    success: true,
+    results,
+    meta: {
+      changes,
+      duration: 0,
+      last_row_id: lastRowId,
+      changed_db: changes > 0,
+      rows_read: results.length,
+      rows_written: changes,
+      size_after: 0
+    }
+  };
+}

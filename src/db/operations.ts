@@ -1,0 +1,546 @@
+export interface RepositoryRow {
+  id: number;
+  maintainer_id: number;
+  github_repository_id: number;
+  github_installation_id: number;
+  owner: string;
+  name: string;
+  full_name: string;
+  merge_permission: number;
+  review_strictness: string | null;
+  custom_guidance: string | null;
+  connected_mcp_json: string;
+  active: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RepositoryInput {
+  repositoryId: number;
+  installationId: number;
+  owner: string;
+  name: string;
+  fullName: string;
+}
+
+export interface RepositoryConfig {
+  mergePermission: boolean;
+  reviewStrictness: string | null;
+  customGuidance: string | null;
+}
+
+export interface AssignmentRow {
+  id: number;
+  maintainer_id: number;
+  repo_id: number;
+  github_issue_id: number | null;
+  issue_number: number;
+  assignee_handle: string;
+  assignee_github_id: number | null;
+  source: "telegram";
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AssignmentInput {
+  issueNumber: number;
+  assigneeHandle: string;
+  githubIssueId?: number | null;
+  assigneeGitHubId?: number | null;
+}
+
+export interface PullRequestEventRow {
+  id: number;
+  maintainer_id: number;
+  repo_id: number;
+  github_pull_request_id: number;
+  pr_number: number;
+  linked_issue_id: number | null;
+  linked_issue_number: number | null;
+  opener_handle: string;
+  opener_github_id: number | null;
+  status: string;
+  ci_status: string | null;
+  scope_check_result: string | null;
+  review_summary: string | null;
+  assignment_status: string | null;
+  last_reviewed_head_sha: string | null;
+  last_delivery_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PullRequestEventInput {
+  pullRequestId: number;
+  prNumber: number;
+  openerHandle: string;
+  linkedIssueId?: number | null;
+  linkedIssueNumber?: number | null;
+  openerGitHubId?: number | null;
+  status: string;
+  ciStatus?: string | null;
+  scopeCheckResult?: string | null;
+  reviewSummary?: string | null;
+  assignmentStatus?: string | null;
+  lastReviewedHeadSha?: string | null;
+  lastDeliveryId?: string | null;
+}
+
+export interface AgentMemoryRow {
+  id: number;
+  maintainer_id: number;
+  repo_id: number;
+  memory_kind: string;
+  content: string;
+  source: string;
+  source_ref: string | null;
+  embedding_ref: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentMemoryInput {
+  memoryKind: string;
+  content: string;
+  source: string;
+  sourceRef?: string | null;
+  embeddingRef?: string | null;
+}
+
+export async function upsertRepository(
+  database: D1Database,
+  maintainerId: number,
+  input: RepositoryInput
+): Promise<RepositoryRow> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(input.repositoryId, "GitHub repository ID");
+  assertPositiveSafeInteger(input.installationId, "GitHub installation ID");
+  assertNonEmpty(input.owner, "Repository owner");
+  assertNonEmpty(input.name, "Repository name");
+  assertNonEmpty(input.fullName, "Repository full name");
+
+  await database
+    .prepare(
+      `INSERT INTO repos (
+         maintainer_id,
+         github_repository_id,
+         github_installation_id,
+         owner,
+         name,
+         full_name
+       )
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (maintainer_id, github_repository_id) DO UPDATE SET
+         github_installation_id = excluded.github_installation_id,
+         owner = excluded.owner,
+         name = excluded.name,
+         full_name = excluded.full_name,
+         active = 1,
+         updated_at = CURRENT_TIMESTAMP`
+    )
+    .bind(
+      maintainerId,
+      input.repositoryId,
+      input.installationId,
+      input.owner,
+      input.name,
+      input.fullName
+    )
+    .run();
+
+  const repository = await findRepositoryByGitHubId(database, maintainerId, input.repositoryId);
+
+  if (repository === null) {
+    throw new Error("Repository was not available after upsert");
+  }
+
+  return repository;
+}
+
+export async function findRepositoryByGitHubId(
+  database: D1Database,
+  maintainerId: number,
+  repositoryId: number
+): Promise<RepositoryRow | null> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repositoryId, "GitHub repository ID");
+
+  return database
+    .prepare(
+      `SELECT id, maintainer_id, github_repository_id, github_installation_id,
+              owner, name, full_name, merge_permission, review_strictness,
+              custom_guidance, connected_mcp_json, active, created_at, updated_at
+       FROM repos
+       WHERE maintainer_id = ?
+         AND github_repository_id = ?`
+    )
+    .bind(maintainerId, repositoryId)
+    .first<RepositoryRow>();
+}
+
+export async function findRepositoryByFullName(
+  database: D1Database,
+  maintainerId: number,
+  fullName: string
+): Promise<RepositoryRow | null> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertNonEmpty(fullName, "Repository full name");
+
+  return database
+    .prepare(
+      `SELECT id, maintainer_id, github_repository_id, github_installation_id,
+              owner, name, full_name, merge_permission, review_strictness,
+              custom_guidance, connected_mcp_json, active, created_at, updated_at
+       FROM repos
+       WHERE maintainer_id = ?
+         AND full_name = ?`
+    )
+    .bind(maintainerId, fullName)
+    .first<RepositoryRow>();
+}
+
+export async function updateRepositoryConfig(
+  database: D1Database,
+  maintainerId: number,
+  repositoryId: number,
+  config: RepositoryConfig
+): Promise<RepositoryRow | null> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repositoryId, "GitHub repository ID");
+  assertOptionalString(config.reviewStrictness, "Review strictness");
+  assertOptionalString(config.customGuidance, "Custom guidance");
+
+  await database
+    .prepare(
+      `UPDATE repos
+       SET merge_permission = ?,
+           review_strictness = ?,
+           custom_guidance = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE maintainer_id = ?
+         AND github_repository_id = ?`
+    )
+    .bind(
+      config.mergePermission ? 1 : 0,
+      config.reviewStrictness ?? null,
+      config.customGuidance ?? null,
+      maintainerId,
+      repositoryId
+    )
+    .run();
+
+  return findRepositoryByGitHubId(database, maintainerId, repositoryId);
+}
+
+export async function upsertIssueAssignment(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  input: AssignmentInput
+): Promise<AssignmentRow> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertPositiveSafeInteger(input.issueNumber, "Issue number");
+  assertNonEmpty(input.assigneeHandle, "Assignee handle");
+  assertOptionalPositiveSafeInteger(input.githubIssueId, "GitHub issue ID");
+  assertOptionalPositiveSafeInteger(input.assigneeGitHubId, "Assignee GitHub ID");
+
+  await database
+    .prepare(
+      `INSERT INTO issues_assignments (
+         maintainer_id,
+         repo_id,
+         github_issue_id,
+         issue_number,
+         assignee_handle,
+         assignee_github_id,
+         source
+       )
+       VALUES (?, ?, ?, ?, ?, ?, 'telegram')
+       ON CONFLICT (repo_id, issue_number) DO UPDATE SET
+         maintainer_id = excluded.maintainer_id,
+         github_issue_id = excluded.github_issue_id,
+         assignee_handle = excluded.assignee_handle,
+         assignee_github_id = excluded.assignee_github_id,
+         updated_at = CURRENT_TIMESTAMP`
+    )
+    .bind(
+      maintainerId,
+      repoId,
+      input.githubIssueId ?? null,
+      input.issueNumber,
+      input.assigneeHandle,
+      input.assigneeGitHubId ?? null
+    )
+    .run();
+
+  const assignment = await findIssueAssignment(
+    database,
+    maintainerId,
+    repoId,
+    input.issueNumber
+  );
+
+  if (assignment === null) {
+    throw new Error("Issue assignment was not available after upsert");
+  }
+
+  return assignment;
+}
+
+export async function findIssueAssignment(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  issueNumber: number
+): Promise<AssignmentRow | null> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertPositiveSafeInteger(issueNumber, "Issue number");
+
+  return database
+    .prepare(
+      `SELECT id, maintainer_id, repo_id, github_issue_id, issue_number,
+              assignee_handle, assignee_github_id, source, created_at, updated_at
+       FROM issues_assignments
+       WHERE maintainer_id = ?
+         AND repo_id = ?
+         AND issue_number = ?`
+    )
+    .bind(maintainerId, repoId, issueNumber)
+    .first<AssignmentRow>();
+}
+
+export async function upsertPullRequestEvent(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  input: PullRequestEventInput
+): Promise<PullRequestEventRow> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertPositiveSafeInteger(input.pullRequestId, "GitHub pull request ID");
+  assertPositiveSafeInteger(input.prNumber, "Pull request number");
+  assertNonEmpty(input.openerHandle, "Pull request opener handle");
+  assertNonEmpty(input.status, "Pull request status");
+  assertOptionalPositiveSafeInteger(input.linkedIssueId, "Linked issue ID");
+  assertOptionalPositiveSafeInteger(input.linkedIssueNumber, "Linked issue number");
+  assertOptionalPositiveSafeInteger(input.openerGitHubId, "Opener GitHub ID");
+  assertOptionalString(input.ciStatus, "CI status");
+  assertOptionalString(input.scopeCheckResult, "Scope-check result");
+  assertOptionalString(input.reviewSummary, "Review summary");
+  assertOptionalString(input.assignmentStatus, "Assignment status");
+  assertOptionalString(input.lastReviewedHeadSha, "Reviewed head SHA");
+  assertOptionalString(input.lastDeliveryId, "GitHub delivery ID");
+
+  await database
+    .prepare(
+      `INSERT INTO pr_events (
+         maintainer_id,
+         repo_id,
+         github_pull_request_id,
+         pr_number,
+         linked_issue_id,
+         linked_issue_number,
+         opener_handle,
+         opener_github_id,
+         status,
+         ci_status,
+         scope_check_result,
+         review_summary,
+         assignment_status,
+         last_reviewed_head_sha,
+         last_delivery_id
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (repo_id, github_pull_request_id) DO UPDATE SET
+         maintainer_id = excluded.maintainer_id,
+         pr_number = excluded.pr_number,
+         linked_issue_id = excluded.linked_issue_id,
+         linked_issue_number = excluded.linked_issue_number,
+         opener_handle = excluded.opener_handle,
+         opener_github_id = excluded.opener_github_id,
+         status = excluded.status,
+         ci_status = excluded.ci_status,
+         scope_check_result = excluded.scope_check_result,
+         review_summary = excluded.review_summary,
+         assignment_status = excluded.assignment_status,
+         last_reviewed_head_sha = excluded.last_reviewed_head_sha,
+         last_delivery_id = excluded.last_delivery_id,
+         updated_at = CURRENT_TIMESTAMP`
+    )
+    .bind(
+      maintainerId,
+      repoId,
+      input.pullRequestId,
+      input.prNumber,
+      input.linkedIssueId ?? null,
+      input.linkedIssueNumber ?? null,
+      input.openerHandle,
+      input.openerGitHubId ?? null,
+      input.status,
+      input.ciStatus ?? null,
+      input.scopeCheckResult ?? null,
+      input.reviewSummary ?? null,
+      input.assignmentStatus ?? null,
+      input.lastReviewedHeadSha ?? null,
+      input.lastDeliveryId ?? null
+    )
+    .run();
+
+  const event = await findPullRequestEvent(
+    database,
+    maintainerId,
+    repoId,
+    input.pullRequestId
+  );
+
+  if (event === null) {
+    throw new Error("Pull request event was not available after upsert");
+  }
+
+  return event;
+}
+
+export async function findPullRequestEvent(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  pullRequestId: number
+): Promise<PullRequestEventRow | null> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertPositiveSafeInteger(pullRequestId, "GitHub pull request ID");
+
+  return database
+    .prepare(
+      `SELECT id, maintainer_id, repo_id, github_pull_request_id, pr_number,
+              linked_issue_id, linked_issue_number, opener_handle, opener_github_id,
+              status, ci_status, scope_check_result, review_summary,
+              assignment_status, last_reviewed_head_sha, last_delivery_id,
+              created_at, updated_at
+       FROM pr_events
+       WHERE maintainer_id = ?
+         AND repo_id = ?
+         AND github_pull_request_id = ?`
+    )
+    .bind(maintainerId, repoId, pullRequestId)
+    .first<PullRequestEventRow>();
+}
+
+export async function addAgentMemory(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  input: AgentMemoryInput
+): Promise<number> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertNonEmpty(input.memoryKind, "Memory kind");
+  assertNonEmpty(input.content, "Memory content");
+  assertNonEmpty(input.source, "Memory source");
+  assertOptionalString(input.sourceRef, "Memory source reference");
+  assertOptionalString(input.embeddingRef, "Memory embedding reference");
+
+  const result = await database
+    .prepare(
+      `INSERT INTO agent_memory (
+         maintainer_id,
+         repo_id,
+         memory_kind,
+         content,
+         source,
+         source_ref,
+         embedding_ref
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      maintainerId,
+      repoId,
+      input.memoryKind,
+      input.content,
+      input.source,
+      input.sourceRef ?? null,
+      input.embeddingRef ?? null
+    )
+    .run();
+
+  if (!Number.isSafeInteger(result.meta.last_row_id) || result.meta.last_row_id <= 0) {
+    throw new Error("Memory insert did not return a row ID");
+  }
+
+  return result.meta.last_row_id;
+}
+
+export async function listAgentMemory(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  memoryKind?: string,
+  limit = 100
+): Promise<AgentMemoryRow[]> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertOptionalString(memoryKind, "Memory kind");
+  if (!Number.isSafeInteger(limit) || limit <= 0 || limit > 1000) {
+    throw new TypeError("Memory limit must be an integer between 1 and 1000");
+  }
+
+  if (memoryKind === undefined || memoryKind === null) {
+    const result = await database
+      .prepare(
+        `SELECT id, maintainer_id, repo_id, memory_kind, content, source,
+                source_ref, embedding_ref, created_at, updated_at
+         FROM agent_memory
+         WHERE maintainer_id = ?
+           AND repo_id = ?
+         ORDER BY updated_at DESC, id DESC
+         LIMIT ?`
+      )
+      .bind(maintainerId, repoId, limit)
+      .all<AgentMemoryRow>();
+
+    return result.results;
+  }
+
+  const result = await database
+    .prepare(
+      `SELECT id, maintainer_id, repo_id, memory_kind, content, source,
+              source_ref, embedding_ref, created_at, updated_at
+       FROM agent_memory
+       WHERE maintainer_id = ?
+         AND repo_id = ?
+         AND memory_kind = ?
+       ORDER BY updated_at DESC, id DESC
+       LIMIT ?`
+    )
+    .bind(maintainerId, repoId, memoryKind, limit)
+    .all<AgentMemoryRow>();
+
+  return result.results;
+}
+
+function assertPositiveSafeInteger(value: number, label: string): void {
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new TypeError(`${label} must be a positive integer`);
+  }
+}
+
+function assertOptionalPositiveSafeInteger(value: number | null | undefined, label: string): void {
+  if (value !== null && value !== undefined) {
+    assertPositiveSafeInteger(value, label);
+  }
+}
+
+function assertNonEmpty(value: string, label: string): void {
+  if (value.length === 0) {
+    throw new TypeError(`${label} must not be empty`);
+  }
+}
+
+function assertOptionalString(value: string | null | undefined, label: string): void {
+  if (value !== null && value !== undefined && value.length === 0) {
+    throw new TypeError(`${label} must not be empty`);
+  }
+}
