@@ -1,3 +1,5 @@
+import { handleGitHubWebhook } from "./github/webhook.ts";
+
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
   "cache-control": "no-store"
@@ -6,6 +8,10 @@ const JSON_HEADERS = {
 export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
+
+    if (url.pathname === "/webhooks/github") {
+      return handleGitHubWebhook(request, env);
+    }
 
     if (request.method !== "GET" || url.pathname !== "/health") {
       return Response.json({ error: "not_found" }, { status: 404, headers: JSON_HEADERS });
