@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import { createHmac, generateKeyPairSync } from "node:crypto";
 import test from "node:test";
 
+import { encryptProviderApiKey } from "../src/ai/provider-credentials.ts";
 import { handleGitHubWebhook } from "../src/github/webhook.ts";
 
 const secret = "test-webhook-secret-with-enough-entropy";
+const encryptionKey = Buffer.from("a".repeat(32)).toString("base64url");
 const { privateKey } = generateKeyPairSync("rsa", {
   modulusLength: 2048,
   privateKeyEncoding: { format: "pem", type: "pkcs1" },
@@ -121,14 +124,27 @@ test("does not send the multiple-issue alert twice for one GitHub delivery", asy
 });
 
 test("validates one linked issue, persists assignment state, and sends the new-PR notice", async () => {
+  const encryptedProviderKey = await encryptProviderApiKey("sk-test-provider-key", {
+    maintainerId: 7,
+    encryptionKey
+  });
   const database = createDatabase([
     {
       maintainer_id: 7,
       telegram_user_id: 812345678,
       github_installation_id: 222333444
     },
-    { id: 19 },
+    { id: 19, review_strictness: "strict", custom_guidance: "Require tests." },
     { assignee_handle: "@OctoCat", assignee_github_id: 12345 },
+    null,
+    { id: 23 },
+    {
+      ai_base_url: "https://agentrouter.org/v1",
+      ai_model: "gpt-5.6-sol",
+      ai_api_key_ciphertext: encryptedProviderKey.ciphertext,
+      ai_api_key_nonce: encryptedProviderKey.nonce,
+      ai_api_key_version: encryptedProviderKey.version
+    },
     { id: 23 }
   ]);
   const kv = createKv();
@@ -139,6 +155,7 @@ test("validates one linked issue, persists assignment state, and sends the new-P
     createRequest(createSingleIssuePayload()),
     {
       DB: database,
+      AI_CONFIG_ENCRYPTION_KEY: encryptionKey,
       GITHUB_APP_ID: "4355710",
       GITHUB_APP_PRIVATE_KEY: privateKey,
       GITHUB_WEBHOOK_SECRET: secret,
@@ -159,15 +176,34 @@ test("validates one linked issue, persists assignment state, and sends the new-P
           );
         }
 
-        return Response.json({
-          id: 998877,
-          number: 42,
-          title: "Keep review state across webhook deliveries",
-          body: "Persist review context in D1.",
-          state: "open",
-          html_url: "https://github.com/example-org/example-repo/issues/42"
-        });
+        if (request.url.endsWith("/issues/42")) {
+          return Response.json({
+            id: 998877,
+            number: 42,
+            title: "Keep review state across webhook deliveries",
+            body: "Persist review context in D1.",
+            state: "open",
+            html_url: "https://github.com/example-org/example-repo/issues/42"
+          });
+        }
+
+        return new Response("diff --git a/src/state.ts b/src/state.ts\n+await saveReview();");
       },
+      aiFetcher: async () =>
+        Response.json({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  scope: "in_scope",
+                  verdict: "clean",
+                  summary: "The change matches the issue and repository guidance.",
+                  findings: []
+                })
+              }
+            }
+          ]
+        }),
       telegramFetcher: async (input, init) => {
         telegramRequest = new Request(input, init);
         return Response.json({ ok: true, result: { message_id: 82 } });
@@ -189,15 +225,190 @@ test("validates one linked issue, persists assignment state, and sends the new-P
     ].join("\n")
   });
 
-  const prInsert = database.statements.find((statement) =>
-    statement.sql.includes("INSERT INTO pr_events")
-  );
+  const prInsert = database.statements
+    .filter((statement) => statement.sql.includes("INSERT INTO pr_events"))
+    .at(-1);
   assert.equal(prInsert.bindings[4], 998877);
   assert.equal(prInsert.bindings[5], 42);
-  assert.equal(prInsert.bindings[8], "awaiting_review");
-  assert.equal(prInsert.bindings[10], "pending");
+  assert.equal(prInsert.bindings[8], "awaiting_ci");
+  assert.equal(prInsert.bindings[10], "in_scope");
   assert.equal(prInsert.bindings[12], "assigned_match");
+  assert.equal(prInsert.bindings[13], "abc123");
   assert.equal(kv.values.get("github:delivery:delivery-123"), "completed");
+});
+
+test("warns on GitHub and Telegram when the review finds the PR out of scope", async () => {
+  const encryptedProviderKey = await encryptProviderApiKey("sk-test-provider-key", {
+    maintainerId: 7,
+    encryptionKey
+  });
+  const database = createDatabase(reviewDatabaseResults(encryptedProviderKey));
+  const kv = createKv();
+  const telegramRequests = [];
+  let githubCommentRequest;
+
+  await handleGitHubWebhook(
+    createRequest(createSingleIssuePayload()),
+    {
+      DB: database,
+      AI_CONFIG_ENCRYPTION_KEY: encryptionKey,
+      GITHUB_APP_ID: "4355710",
+      GITHUB_APP_PRIVATE_KEY: privateKey,
+      GITHUB_WEBHOOK_SECRET: secret,
+      KV: kv,
+      TELEGRAM_BOT_TOKEN: "1234567890:telegram-test-token"
+    },
+    {
+      githubFetcher: async (input, init) => {
+        const request = new Request(input, init);
+
+        if (request.url.endsWith("/access_tokens")) {
+          return Response.json(
+            {
+              token: "ghs_example-installation-token",
+              expires_at: "2026-08-16T13:00:00Z"
+            },
+            { status: 201 }
+          );
+        }
+
+        if (request.url.endsWith("/issues/42")) {
+          return issueResponse();
+        }
+
+        if (request.url.endsWith("/issues/73/comments")) {
+          githubCommentRequest = request;
+          return Response.json({
+            id: 991,
+            html_url: "https://github.com/example-org/example-repo/pull/73#issuecomment-991"
+          });
+        }
+
+        return new Response("diff --git a/README.md b/README.md\n+Unrelated copy change.");
+      },
+      aiFetcher: async () =>
+        Response.json({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  scope: "out_of_scope",
+                  verdict: "needs_changes",
+                  summary: "The diff changes documentation instead of persisting review state.",
+                  findings: []
+                })
+              }
+            }
+          ]
+        }),
+      telegramFetcher: async (input, init) => {
+        telegramRequests.push(new Request(input, init));
+        return Response.json({ ok: true, result: { message_id: 82 + telegramRequests.length } });
+      }
+    }
+  );
+
+  assert.equal(telegramRequests.length, 2);
+  assert.deepEqual(await telegramRequests[1].json(), {
+    chat_id: 812345678,
+    text: [
+      "⚠️ Out of scope — example-org/example-repo #73",
+      "Linked to #42 but diff doesn't match.",
+      "Your call — reply to merge / close / comment."
+    ].join("\n")
+  });
+  assert.match((await githubCommentRequest.json()).body, /does not match the issue scope/);
+  const finalInsert = database.statements
+    .filter((statement) => statement.sql.includes("INSERT INTO pr_events"))
+    .at(-1);
+  assert.equal(finalInsert.bindings[8], "out_of_scope");
+  assert.equal(finalInsert.bindings[10], "out_of_scope");
+  assert.equal(finalInsert.bindings[13], "abc123");
+});
+
+test("requests changes on the reviewed head when an in-scope review finds a blocker", async () => {
+  const encryptedProviderKey = await encryptProviderApiKey("sk-test-provider-key", {
+    maintainerId: 7,
+    encryptionKey
+  });
+  const database = createDatabase(reviewDatabaseResults(encryptedProviderKey));
+  let githubReviewRequest;
+
+  await handleGitHubWebhook(
+    createRequest(createSingleIssuePayload()),
+    {
+      DB: database,
+      AI_CONFIG_ENCRYPTION_KEY: encryptionKey,
+      GITHUB_APP_ID: "4355710",
+      GITHUB_APP_PRIVATE_KEY: privateKey,
+      GITHUB_WEBHOOK_SECRET: secret,
+      KV: createKv(),
+      TELEGRAM_BOT_TOKEN: "1234567890:telegram-test-token"
+    },
+    {
+      githubFetcher: async (input, init) => {
+        const request = new Request(input, init);
+
+        if (request.url.endsWith("/access_tokens")) {
+          return Response.json(
+            {
+              token: "ghs_example-installation-token",
+              expires_at: "2026-08-16T13:00:00Z"
+            },
+            { status: 201 }
+          );
+        }
+
+        if (request.url.endsWith("/issues/42")) {
+          return issueResponse();
+        }
+
+        if (request.url.endsWith("/pulls/73/reviews")) {
+          githubReviewRequest = request;
+          return Response.json({
+            id: 992,
+            state: "CHANGES_REQUESTED",
+            html_url: "https://github.com/example-org/example-repo/pull/73#pullrequestreview-992"
+          });
+        }
+
+        return new Response("diff --git a/src/state.ts b/src/state.ts\n+await saveReview();");
+      },
+      aiFetcher: async () =>
+        Response.json({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  scope: "in_scope",
+                  verdict: "needs_changes",
+                  summary: "The write failure is not handled.",
+                  findings: [
+                    {
+                      path: "src/state.ts",
+                      line: 18,
+                      message: "Handle and surface the D1 write failure."
+                    }
+                  ]
+                })
+              }
+            }
+          ]
+        }),
+      telegramFetcher: async () =>
+        Response.json({ ok: true, result: { message_id: 82 } })
+    }
+  );
+
+  const reviewBody = await githubReviewRequest.json();
+  assert.equal(reviewBody.event, "REQUEST_CHANGES");
+  assert.equal(reviewBody.commit_id, "abc123");
+  assert.match(reviewBody.body, /`src\/state.ts:18`/);
+  const finalInsert = database.statements
+    .filter((statement) => statement.sql.includes("INSERT INTO pr_events"))
+    .at(-1);
+  assert.equal(finalInsert.bindings[8], "needs_changes");
+  assert.equal(finalInsert.bindings[10], "in_scope");
 });
 
 test("does not review or notify when the linked number is another pull request", async () => {
@@ -373,13 +584,49 @@ function createSingleIssuePayload() {
     pull_request: {
       id: 777888,
       number: 73,
+      title: "Persist PR review state",
       body: "Fixes #42.",
+      base: { ref: "main" },
+      head: { sha: "abc123" },
       user: { id: 12345, login: "octocat" }
     }
   });
 }
 
-function createDatabase(firstResults) {
+function issueResponse() {
+  return Response.json({
+    id: 998877,
+    number: 42,
+    title: "Keep review state across webhook deliveries",
+    body: "Persist review context in D1.",
+    state: "open",
+    html_url: "https://github.com/example-org/example-repo/issues/42"
+  });
+}
+
+function reviewDatabaseResults(encryptedProviderKey) {
+  return [
+    {
+      maintainer_id: 7,
+      telegram_user_id: 812345678,
+      github_installation_id: 222333444
+    },
+    { id: 19, review_strictness: "strict", custom_guidance: "Require tests." },
+    { assignee_handle: "@OctoCat", assignee_github_id: 12345 },
+    null,
+    { id: 23 },
+    {
+      ai_base_url: "https://agentrouter.org/v1",
+      ai_model: "gpt-5.6-sol",
+      ai_api_key_ciphertext: encryptedProviderKey.ciphertext,
+      ai_api_key_nonce: encryptedProviderKey.nonce,
+      ai_api_key_version: encryptedProviderKey.version
+    },
+    { id: 23 }
+  ];
+}
+
+function createDatabase(firstResults, allResults = []) {
   const database = {
     statements: [],
     prepare(sql) {
@@ -404,6 +651,21 @@ function createDatabase(firstResults) {
               changed_db: true,
               rows_read: 0,
               rows_written: 1,
+              size_after: 0
+            }
+          };
+        },
+        async all() {
+          return allResults.shift() ?? {
+            success: true,
+            results: [],
+            meta: {
+              changes: 0,
+              duration: 0,
+              last_row_id: 0,
+              changed_db: false,
+              rows_read: 0,
+              rows_written: 0,
               size_after: 0
             }
           };

@@ -2,14 +2,26 @@ import { verifyGitHubWebhookSignature } from "./webhook-signature.ts";
 import { findActiveInstallationOwner } from "../db/onboarding.ts";
 import {
   findIssueAssignment,
+  findPullRequestEvent,
+  listAgentMemory,
   upsertPullRequestEvent,
   upsertRepository
 } from "../db/operations.ts";
+import { loadAiProviderConfig } from "../db/ai-provider.ts";
 import { determineAssignmentStatus } from "../review/assignment-status.ts";
+import {
+  reviewPullRequest,
+  type PullRequestReviewResult
+} from "../review/llm-review.ts";
 import { sendTelegramMessage } from "../telegram/bot-api.ts";
 import { createGitHubInstallationToken } from "./app-auth.ts";
 import { getGitHubIssue } from "./issue-client.ts";
 import { extractLinkedIssueNumbers } from "./linked-issues.ts";
+import { getGitHubPullRequestDiff } from "./pull-request-client.ts";
+import {
+  createGitHubIssueComment,
+  createGitHubPullRequestReview
+} from "./review-client.ts";
 
 const MAX_GITHUB_PAYLOAD_BYTES = 25 * 1024 * 1024;
 const JSON_HEADERS = {
@@ -33,11 +45,20 @@ const SUPPORTED_EVENTS = [
   "workflow_run"
 ] as const;
 
+const REVIEWABLE_PULL_REQUEST_ACTIONS = [
+  "edited",
+  "opened",
+  "ready_for_review",
+  "reopened",
+  "synchronize"
+] as const;
+
 type GitHubWebhookEnv = Pick<Env, "GITHUB_WEBHOOK_SECRET"> &
   Partial<
     Pick<
       Env,
       | "DB"
+      | "AI_CONFIG_ENCRYPTION_KEY"
       | "GITHUB_APP_ID"
       | "GITHUB_APP_PRIVATE_KEY"
       | "KV"
@@ -46,6 +67,7 @@ type GitHubWebhookEnv = Pick<Env, "GITHUB_WEBHOOK_SECRET"> &
   >;
 
 export interface GitHubWebhookDependencies {
+  aiFetcher?: typeof fetch;
   githubFetcher?: typeof fetch;
   telegramFetcher?: typeof fetch;
   waitUntil?: (promise: Promise<void>) => void;
@@ -113,6 +135,7 @@ export async function handleGitHubWebhook(
       payload,
       env,
       delivery,
+      dependencies.aiFetcher,
       dependencies.githubFetcher,
       dependencies.telegramFetcher
     ).catch((error: unknown) => {
@@ -139,18 +162,27 @@ async function handlePullRequestEvent(
   payload: Record<string, unknown>,
   env: GitHubWebhookEnv,
   delivery: string,
+  aiFetcher?: typeof fetch,
   githubFetcher?: typeof fetch,
   telegramFetcher?: typeof fetch
 ): Promise<void> {
-  if (payload.action !== "opened" || env.DB === undefined || env.TELEGRAM_BOT_TOKEN === undefined) {
+  if (
+    !isReviewablePullRequestAction(payload.action) ||
+    env.DB === undefined ||
+    env.TELEGRAM_BOT_TOKEN === undefined
+  ) {
     return;
   }
+
+  const action = payload.action;
 
   const pullRequest = isRecord(payload.pull_request) ? payload.pull_request : null;
   const repository = isRecord(payload.repository) ? payload.repository : null;
   const installation = isRecord(payload.installation) ? payload.installation : null;
   const repositoryOwner = isRecord(repository?.owner) ? repository.owner : null;
   const user = isRecord(pullRequest?.user) ? pullRequest.user : null;
+  const head = isRecord(pullRequest?.head) ? pullRequest.head : null;
+  const base = isRecord(pullRequest?.base) ? pullRequest.base : null;
   const repositoryId = numberValue(repository?.id);
   const installationId = numberValue(installation?.id);
   const pullRequestId = numberValue(pullRequest?.id);
@@ -160,6 +192,10 @@ async function handlePullRequestEvent(
   const name = stringValue(repository?.name);
   const openerHandle = stringValue(user?.login);
   const openerGitHubId = numberValue(user?.id);
+  const pullRequestTitle = stringValue(pullRequest?.title);
+  const pullRequestBody = typeof pullRequest?.body === "string" ? pullRequest.body : null;
+  const headSha = stringValue(head?.sha);
+  const baseRef = stringValue(base?.ref);
 
   if (
     repositoryId === null ||
@@ -175,7 +211,7 @@ async function handlePullRequestEvent(
   }
 
   const linkedIssueNumbers = extractLinkedIssueNumbers(
-    typeof pullRequest?.body === "string" ? pullRequest.body : null,
+    pullRequestBody,
     fullName
   );
 
@@ -287,6 +323,26 @@ async function handlePullRequestEvent(
       openerGitHubId
     );
 
+    if (pullRequestTitle === null || headSha === null || baseRef === null) {
+      throw new Error("GitHub pull request review context is incomplete");
+    }
+
+    const existingEvent = await findPullRequestEvent(
+      env.DB,
+      installationOwner.maintainerId,
+      repositoryRow.id,
+      pullRequestId
+    );
+
+    if (
+      action !== "edited" &&
+      existingEvent?.last_reviewed_head_sha === headSha &&
+      isTerminalReviewStatus(existingEvent.status)
+    ) {
+      await completeDelivery(env.KV, deliveryKey);
+      return;
+    }
+
     await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
       pullRequestId,
       prNumber: pullRequestNumber,
@@ -300,20 +356,195 @@ async function handlePullRequestEvent(
       lastDeliveryId: delivery
     });
 
-    await sendTelegramMessage({
-      token: env.TELEGRAM_BOT_TOKEN,
-      chatId: installationOwner.telegramUserId,
-      text:
-        " New PR \u2014 " +
-        fullName +
-        "\nIssue: #" +
-        issue.number +
-        " \u2014 " +
-        issue.title +
-        "\nOpened by: " +
+    if (action === "opened") {
+      await sendTelegramMessage({
+        token: env.TELEGRAM_BOT_TOKEN,
+        chatId: installationOwner.telegramUserId,
+        text:
+          " New PR \u2014 " +
+          fullName +
+          "\nIssue: #" +
+          issue.number +
+          " \u2014 " +
+          issue.title +
+          "\nOpened by: " +
+          openerHandle,
+        fetcher: telegramFetcher
+      });
+    }
+
+    if (env.AI_CONFIG_ENCRYPTION_KEY === undefined) {
+      throw new Error("AI provider credential decryption is unavailable");
+    }
+
+    const provider = await loadAiProviderConfig(
+      env.DB,
+      installationOwner.maintainerId,
+      env.AI_CONFIG_ENCRYPTION_KEY
+    );
+
+    if (provider === null) {
+      await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
+        pullRequestId,
+        prNumber: pullRequestNumber,
+        linkedIssueId: issue.id,
+        linkedIssueNumber: issue.number,
         openerHandle,
-      fetcher: telegramFetcher
-    });
+        openerGitHubId,
+        status: "awaiting_ai_provider",
+        scopeCheckResult: "pending",
+        reviewSummary: "AI provider configuration is required before review.",
+        assignmentStatus,
+        lastDeliveryId: delivery
+      });
+      await sendTelegramMessage({
+        token: env.TELEGRAM_BOT_TOKEN,
+        chatId: installationOwner.telegramUserId,
+        text:
+          "\u26a0\ufe0f Review paused \u2014 " +
+          fullName +
+          " #" +
+          pullRequestNumber +
+          "\nAI provider is not configured. Use /ai to connect one.",
+        fetcher: telegramFetcher
+      });
+      await completeDelivery(env.KV, deliveryKey);
+      return;
+    }
+
+    try {
+      const diff = await getGitHubPullRequestDiff({
+        owner,
+        repository: name,
+        pullRequestNumber,
+        token: installationToken.token,
+        fetcher: githubFetcher
+      });
+
+      if (diff.truncated || diff.text.length === 0) {
+        const summary = diff.truncated
+          ? "The pull request diff is too large for a complete automated review."
+          : "The pull request diff is empty, so an automated review cannot be completed.";
+        await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
+          pullRequestId,
+          prNumber: pullRequestNumber,
+          linkedIssueId: issue.id,
+          linkedIssueNumber: issue.number,
+          openerHandle,
+          openerGitHubId,
+          status: "needs_maintainer_decision",
+          scopeCheckResult: "incomplete_diff",
+          reviewSummary: summary,
+          assignmentStatus,
+          lastReviewedHeadSha: headSha,
+          lastDeliveryId: delivery
+        });
+        await sendTelegramMessage({
+          token: env.TELEGRAM_BOT_TOKEN,
+          chatId: installationOwner.telegramUserId,
+          text:
+            "\u26a0\ufe0f Needs review \u2014 " +
+            fullName +
+            " #" +
+            pullRequestNumber +
+            "\n" +
+            summary,
+          fetcher: telegramFetcher
+        });
+        await completeDelivery(env.KV, deliveryKey);
+        return;
+      }
+
+      const memories = await listAgentMemory(
+        env.DB,
+        installationOwner.maintainerId,
+        repositoryRow.id,
+        undefined,
+        50
+      );
+      const review = await reviewPullRequest({
+        provider,
+        input: {
+          repository: fullName,
+          reviewStrictness: repositoryRow.review_strictness,
+          customGuidance: repositoryRow.custom_guidance,
+          conventions: memories.map((memory) => memory.content),
+          issue: {
+            number: issue.number,
+            title: issue.title,
+            body: issue.body
+          },
+          pullRequest: {
+            number: pullRequestNumber,
+            title: pullRequestTitle,
+            body: pullRequestBody,
+            baseRef,
+            headSha
+          },
+          diff: diff.text
+        },
+        fetcher: aiFetcher
+      });
+
+      await applyReviewResult({
+        database: env.DB,
+        maintainerId: installationOwner.maintainerId,
+        repositoryId: repositoryRow.id,
+        repository: fullName,
+        owner,
+        repositoryName: name,
+        pullRequestId,
+        pullRequestNumber,
+        issueId: issue.id,
+        issueNumber: issue.number,
+        openerHandle,
+        openerGitHubId,
+        assignmentStatus,
+        headSha,
+        delivery,
+        review,
+        installationToken: installationToken.token,
+        telegramUserId: installationOwner.telegramUserId,
+        telegramToken: env.TELEGRAM_BOT_TOKEN,
+        githubFetcher,
+        telegramFetcher
+      });
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          log: "pull_request_review_failed",
+          delivery,
+          repository: fullName,
+          pullRequestNumber,
+          message: error instanceof Error ? error.message : "unknown_error"
+        })
+      );
+      await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
+        pullRequestId,
+        prNumber: pullRequestNumber,
+        linkedIssueId: issue.id,
+        linkedIssueNumber: issue.number,
+        openerHandle,
+        openerGitHubId,
+        status: "review_failed",
+        scopeCheckResult: "pending",
+        reviewSummary: "Automated review failed and requires another event or manual retry.",
+        assignmentStatus,
+        lastDeliveryId: delivery
+      });
+      await sendTelegramMessage({
+        token: env.TELEGRAM_BOT_TOKEN,
+        chatId: installationOwner.telegramUserId,
+        text:
+          "\u26a0\ufe0f Review unavailable \u2014 " +
+          fullName +
+          " #" +
+          pullRequestNumber +
+          "\nAutomated review failed. No approval or merge action was taken.",
+        fetcher: telegramFetcher
+      });
+    }
+
     await completeDelivery(env.KV, deliveryKey);
   } catch (error) {
     if (env.KV !== undefined) {
@@ -322,6 +553,171 @@ async function handlePullRequestEvent(
 
     throw error;
   }
+}
+
+async function applyReviewResult({
+  database,
+  maintainerId,
+  repositoryId,
+  repository,
+  owner,
+  repositoryName,
+  pullRequestId,
+  pullRequestNumber,
+  issueId,
+  issueNumber,
+  openerHandle,
+  openerGitHubId,
+  assignmentStatus,
+  headSha,
+  delivery,
+  review,
+  installationToken,
+  telegramUserId,
+  telegramToken,
+  githubFetcher,
+  telegramFetcher
+}: {
+  database: D1Database;
+  maintainerId: number;
+  repositoryId: number;
+  repository: string;
+  owner: string;
+  repositoryName: string;
+  pullRequestId: number;
+  pullRequestNumber: number;
+  issueId: number;
+  issueNumber: number;
+  openerHandle: string;
+  openerGitHubId: number | null;
+  assignmentStatus: string;
+  headSha: string;
+  delivery: string;
+  review: PullRequestReviewResult;
+  installationToken: string;
+  telegramUserId: number;
+  telegramToken: string;
+  githubFetcher?: typeof fetch;
+  telegramFetcher?: typeof fetch;
+}): Promise<void> {
+  const commonState = {
+    pullRequestId,
+    prNumber: pullRequestNumber,
+    linkedIssueId: issueId,
+    linkedIssueNumber: issueNumber,
+    openerHandle,
+    openerGitHubId,
+    reviewSummary: review.summary,
+    assignmentStatus,
+    lastReviewedHeadSha: headSha,
+    lastDeliveryId: delivery
+  };
+
+  if (review.scope === "out_of_scope") {
+    await upsertPullRequestEvent(database, maintainerId, repositoryId, {
+      ...commonState,
+      status: "out_of_scope",
+      scopeCheckResult: "out_of_scope"
+    });
+
+    try {
+      await createGitHubIssueComment({
+        owner,
+        repository: repositoryName,
+        issueNumber: pullRequestNumber,
+        token: installationToken,
+        body:
+          "**Needs review**\n\nLinked to `#" +
+          issueNumber +
+          "`, but the diff does not match the issue scope.\n\n" +
+          review.summary,
+        fetcher: githubFetcher
+      });
+      await sendTelegramMessage({
+        token: telegramToken,
+        chatId: telegramUserId,
+        text:
+          "\u26a0\ufe0f Out of scope \u2014 " +
+          repository +
+          " #" +
+          pullRequestNumber +
+          "\nLinked to #" +
+          issueNumber +
+          " but diff doesn't match.\nYour call \u2014 reply to merge / close / comment.",
+        fetcher: telegramFetcher
+      });
+    } catch (error) {
+      logReviewActionFailure(repository, pullRequestNumber, "out_of_scope_notification", error);
+    }
+
+    return;
+  }
+
+  if (review.verdict === "needs_changes") {
+    await upsertPullRequestEvent(database, maintainerId, repositoryId, {
+      ...commonState,
+      status: "needs_changes",
+      scopeCheckResult: "in_scope"
+    });
+
+    try {
+      await createGitHubPullRequestReview({
+        owner,
+        repository: repositoryName,
+        pullRequestNumber,
+        token: installationToken,
+        event: "REQUEST_CHANGES",
+        body: formatNeedsChangesReview(review),
+        commitId: headSha,
+        fetcher: githubFetcher
+      });
+    } catch (error) {
+      logReviewActionFailure(repository, pullRequestNumber, "request_changes", error);
+    }
+
+    return;
+  }
+
+  await upsertPullRequestEvent(database, maintainerId, repositoryId, {
+    ...commonState,
+    status: "awaiting_ci",
+    scopeCheckResult: "in_scope"
+  });
+}
+
+function formatNeedsChangesReview(review: PullRequestReviewResult): string {
+  const lines = ["**Needs changes**", "", review.summary];
+
+  if (review.findings.length > 0) {
+    lines.push("");
+
+    for (const finding of review.findings) {
+      const location =
+        finding.path === null
+          ? "Review finding"
+          : "`" + finding.path + (finding.line === null ? "" : ":" + finding.line) + "`";
+      lines.push("- " + location + ": " + finding.message);
+    }
+  }
+
+  return lines.join("\n");
+}
+
+function logReviewActionFailure(
+  repository: string,
+  pullRequestNumber: number,
+  action: string,
+  error: unknown
+): void {
+  console.error(
+    JSON.stringify({
+      log: "github_review_action_failed",
+      repository,
+      pullRequestNumber,
+      action,
+      message: error instanceof Error ? error.message : "unknown_error"
+    })
+  );
 }
 
 async function completeDelivery(kv: KVNamespace | undefined, deliveryKey: string): Promise<void> {
@@ -411,6 +807,21 @@ function getWebhookMetadata(payload: Record<string, unknown>): Record<string, st
 
 function isSupportedEvent(event: string): boolean {
   return (SUPPORTED_EVENTS as readonly string[]).includes(event);
+}
+
+function isReviewablePullRequestAction(
+  value: unknown
+): value is (typeof REVIEWABLE_PULL_REQUEST_ACTIONS)[number] {
+  return (
+    typeof value === "string" &&
+    (REVIEWABLE_PULL_REQUEST_ACTIONS as readonly string[]).includes(value)
+  );
+}
+
+function isTerminalReviewStatus(status: string): boolean {
+  return ["awaiting_ci", "needs_changes", "needs_maintainer_decision", "out_of_scope"].includes(
+    status
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
