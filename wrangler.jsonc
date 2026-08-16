@@ -15,7 +15,8 @@
       "GITHUB_APP_PRIVATE_KEY",
       "GITHUB_WEBHOOK_SECRET",
       "TELEGRAM_BOT_TOKEN",
-      "TELEGRAM_WEBHOOK_SECRET"
+      "TELEGRAM_WEBHOOK_SECRET",
+      "AI_CONFIG_ENCRYPTION_KEY"
     ]
   },
   "observability": {
