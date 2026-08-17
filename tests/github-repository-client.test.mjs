@@ -8,24 +8,24 @@ import {
 
 test("lists installation repositories with authenticated bounded pagination", async () => {
   const requests = [];
-  const firstPage = Array.from({ length: 100 }, (_, index) => repository(index + 1));
+  const firstPage = Array.from({ length: 25 }, (_, index) => repository(index + 1));
   const result = await listGitHubInstallationRepositories({
     installationToken: "installation-token",
     fetcher: async (input, init) => {
       const request = new Request(input, init);
       requests.push(request);
-      return Response.json({ repositories: requests.length === 1 ? firstPage : [repository(101)] });
+      return Response.json({ repositories: requests.length === 1 ? firstPage : [repository(26)] });
     }
   });
 
-  assert.equal(result.length, 101);
+  assert.equal(result.length, 26);
   assert.deepEqual(result[0], {
     id: 1,
     owner: "example-org",
     name: "repo-1",
     fullName: "example-org/repo-1"
   });
-  assert.equal(new URL(requests[0].url).searchParams.get("per_page"), "100");
+  assert.equal(new URL(requests[0].url).searchParams.get("per_page"), "25");
   assert.equal(new URL(requests[1].url).searchParams.get("page"), "2");
   assert.equal(requests[0].headers.get("authorization"), "Bearer installation-token");
 });

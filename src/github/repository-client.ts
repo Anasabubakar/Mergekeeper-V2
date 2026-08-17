@@ -2,7 +2,7 @@ const GITHUB_API_URL = "https://api.github.com";
 const GITHUB_API_VERSION = "2026-03-10";
 const GITHUB_USER_AGENT = "MergeKeeper/2";
 const MAX_GITHUB_RESPONSE_BYTES = 512 * 1024;
-const REPOSITORIES_PER_PAGE = 100;
+const REPOSITORIES_PER_PAGE = 25;
 const MAX_REPOSITORY_PAGES = 100;
 
 export interface GitHubInstallationRepository {
