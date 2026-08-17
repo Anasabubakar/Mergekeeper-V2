@@ -7,9 +7,19 @@ import {
   findMaintainerByTelegramUserId
 } from "../db/onboarding.ts";
 import {
+  findRepositoryByFullName,
+  listActiveRepositories,
+  upsertIssueAssignment,
+  type RepositoryRow
+} from "../db/operations.ts";
+import {
   AGENTROUTER_REFERRAL_URL,
   handleAiProviderTelegramInput
 } from "./ai-provider.ts";
+import {
+  parseAssignmentInstruction,
+  type AssignmentInstruction
+} from "./assignment-instruction.ts";
 import { sendTelegramMessage } from "./bot-api.ts";
 
 const MAX_TELEGRAM_PAYLOAD_BYTES = 1024 * 1024;
@@ -101,6 +111,19 @@ export async function handleTelegramWebhook(
       });
     }
 
+    const assignmentInstruction = parseAssignmentInstruction(metadata.text);
+
+    if (assignmentInstruction !== null) {
+      return handleAssignmentInstruction({
+        instruction: assignmentInstruction,
+        database: env.DB,
+        maintainerId: maintainer.id,
+        chatId: metadata.chatId,
+        token: env.TELEGRAM_BOT_TOKEN,
+        fetcher: dependencies.telegramFetcher
+      });
+    }
+
     const aiResult = await handleAiProviderTelegramInput(
       {
         command,
@@ -167,6 +190,89 @@ export async function handleTelegramWebhook(
     );
     return jsonResponse({ error: "command_failed" }, 500);
   }
+}
+
+async function handleAssignmentInstruction({
+  instruction,
+  database,
+  maintainerId,
+  chatId,
+  token,
+  fetcher
+}: {
+  instruction: AssignmentInstruction;
+  database: D1Database;
+  maintainerId: number;
+  chatId: number;
+  token: string;
+  fetcher?: typeof fetch;
+}): Promise<Response> {
+  const repository = await resolveAssignmentRepository(
+    database,
+    maintainerId,
+    instruction.repository
+  );
+
+  if (repository === "repository_required") {
+    await sendTelegramMessage({
+      token,
+      chatId,
+      text: [
+        "Which repository? Reply with owner/repo, for example:",
+        `AfriWage/AfriWage issue #${instruction.issueNumber} is assigned to @${instruction.assigneeHandle}`
+      ].join("\n"),
+      fetcher
+    });
+    return jsonResponse({ accepted: true, handled: "assignment_repository_required" }, 202);
+  }
+
+  if (repository === "not_connected") {
+    await sendTelegramMessage({
+      token,
+      chatId,
+      text: `Repository not connected — ${instruction.repository ?? "no active repositories"}`,
+      fetcher
+    });
+    return jsonResponse({ accepted: true, handled: "assignment_repository_not_connected" }, 202);
+  }
+
+  await upsertIssueAssignment(database, maintainerId, repository.id, {
+    issueNumber: instruction.issueNumber,
+    assigneeHandle: instruction.assigneeHandle
+  });
+  await sendTelegramMessage({
+    token,
+    chatId,
+    text: [
+      `Assignment saved — ${repository.full_name} #${instruction.issueNumber}`,
+      `Assignee: @${instruction.assigneeHandle}`
+    ].join("\n"),
+    fetcher
+  });
+  return jsonResponse({ accepted: true, handled: "assignment_saved" }, 202);
+}
+
+async function resolveAssignmentRepository(
+  database: D1Database,
+  maintainerId: number,
+  repositoryReference: string | null
+): Promise<RepositoryRow | "repository_required" | "not_connected"> {
+  if (repositoryReference !== null) {
+    const repository = await findRepositoryByFullName(
+      database,
+      maintainerId,
+      repositoryReference
+    );
+    return repository !== null && repository.active === 1 ? repository : "not_connected";
+  }
+
+  const repositories = await listActiveRepositories(database, maintainerId);
+
+  if (repositories.length === 1) {
+    return repositories[0];
+  }
+
+  return repositories.length === 0 ? "not_connected" : "repository_required";
 }
 
 async function handleUnclaimedTelegramUser({

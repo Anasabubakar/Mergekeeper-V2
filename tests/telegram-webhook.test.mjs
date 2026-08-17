@@ -172,6 +172,138 @@ test("creates a state-bound GitHub App installation link", async () => {
   assert.match(database.statements[1].bindings[0], /^[a-f0-9]{64}$/);
 });
 
+test("stores a repository-qualified assignment instruction", async () => {
+  const repository = repositoryRow();
+  const assignment = assignmentRow();
+  const database = createDatabase({
+    firstResults: [maintainer(7, 812345678), repository, assignment]
+  });
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(
+      createUpdate(
+        812345678,
+        "example-org/example-repo issue #42 is assigned to @someone"
+      )
+    ),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { accepted: true, handled: "assignment_saved" });
+  const assignmentInsert = database.statements.find((statement) =>
+    statement.sql.includes("INSERT INTO issues_assignments")
+  );
+  assert.deepEqual(assignmentInsert.bindings, [7, 19, null, 42, "someone", null]);
+  assert.equal(
+    messages[0].text,
+    "Assignment saved — example-org/example-repo #42\nAssignee: @someone"
+  );
+});
+
+test("uses the only active repository when an assignment omits owner/repo", async () => {
+  const repository = repositoryRow();
+  const database = createDatabase({
+    firstResults: [maintainer(7, 812345678), assignmentRow()],
+    allResults: [result({ results: [repository] })]
+  });
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(812345678, "issue #42 is assigned to @someone")),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { accepted: true, handled: "assignment_saved" });
+  assert.deepEqual(database.statements[1].bindings, [7]);
+  assert.equal(
+    messages[0].text,
+    "Assignment saved — example-org/example-repo #42\nAssignee: @someone"
+  );
+});
+
+test("asks for owner/repo when multiple active repositories exist", async () => {
+  const database = createDatabase({
+    firstResults: [maintainer(7, 812345678)],
+    allResults: [
+      result({
+        results: [
+          repositoryRow(),
+          repositoryRow({ id: 20, fullName: "example-org/second-repo" })
+        ]
+      })
+    ]
+  });
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(812345678, "issue #42 is assigned to @someone")),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), {
+    accepted: true,
+    handled: "assignment_repository_required"
+  });
+  assert.equal(
+    messages[0].text,
+    [
+      "Which repository? Reply with owner/repo, for example:",
+      "AfriWage/AfriWage issue #42 is assigned to @someone"
+    ].join("\n")
+  );
+  assert.equal(
+    database.statements.some((statement) =>
+      statement.sql.includes("INSERT INTO issues_assignments")
+    ),
+    false
+  );
+});
+
+test("reports a qualified repository that is not connected", async () => {
+  const database = createDatabase({
+    firstResults: [maintainer(7, 812345678), null]
+  });
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(
+      createUpdate(812345678, "missing/repo issue #42 is assigned to @someone")
+    ),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), {
+    accepted: true,
+    handled: "assignment_repository_not_connected"
+  });
+  assert.equal(messages[0].text, "Repository not connected — missing/repo");
+});
+
+test("reports when an unqualified assignment has no active repository", async () => {
+  const database = createDatabase({
+    firstResults: [maintainer(7, 812345678)],
+    allResults: [result()]
+  });
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(812345678, "issue #42 is assigned to @someone")),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), {
+    accepted: true,
+    handled: "assignment_repository_not_connected"
+  });
+  assert.equal(messages[0].text, "Repository not connected — no active repositories");
+});
+
 test("recommends AgentRouter when AI provider configuration is missing", async () => {
   const messages = [];
   const response = await handleTelegramWebhook(
@@ -315,7 +447,7 @@ function createTelegramFetcher(messages) {
   };
 }
 
-function createDatabase({ firstResults = [], batchResults = [] } = {}) {
+function createDatabase({ firstResults = [], allResults = [], batchResults = [] } = {}) {
   const database = {
     statements: [],
     prepare(sql) {
@@ -331,6 +463,9 @@ function createDatabase({ firstResults = [], batchResults = [] } = {}) {
         },
         async run() {
           return result({ changes: 1 });
+        },
+        async all() {
+          return allResults.shift() ?? result();
         }
       };
       database.statements.push(statement);
@@ -341,6 +476,42 @@ function createDatabase({ firstResults = [], batchResults = [] } = {}) {
     }
   };
   return database;
+}
+
+function repositoryRow({ id = 19, fullName = "example-org/example-repo" } = {}) {
+  const [owner, name] = fullName.split("/");
+  return {
+    id,
+    maintainer_id: 7,
+    github_repository_id: 987654 + id,
+    github_installation_id: 222333444,
+    owner,
+    name,
+    full_name: fullName,
+    merge_permission: 0,
+    merge_method: "squash",
+    review_strictness: null,
+    custom_guidance: null,
+    connected_mcp_json: "[]",
+    active: 1,
+    created_at: "2026-08-16 12:00:00",
+    updated_at: "2026-08-16 12:00:00"
+  };
+}
+
+function assignmentRow() {
+  return {
+    id: 31,
+    maintainer_id: 7,
+    repo_id: 19,
+    github_issue_id: null,
+    issue_number: 42,
+    assignee_handle: "someone",
+    assignee_github_id: null,
+    source: "telegram",
+    created_at: "2026-08-16 12:00:00",
+    updated_at: "2026-08-16 12:00:00"
+  };
 }
 
 function maintainer(id, telegramUserId) {
