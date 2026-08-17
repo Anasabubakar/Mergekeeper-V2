@@ -31,6 +31,8 @@ export interface RepositoryConfig {
   customGuidance: string | null;
 }
 
+export interface InstallationRepositoryInput extends RepositoryInput {}
+
 export interface AssignmentRow {
   id: number;
   maintainer_id: number;
@@ -199,6 +201,90 @@ export async function findRepositoryByFullName(
     )
     .bind(maintainerId, fullName)
     .first<RepositoryRow>();
+}
+
+export async function listActiveRepositories(
+  database: D1Database,
+  maintainerId: number
+): Promise<RepositoryRow[]> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+
+  const result = await database
+    .prepare(
+      `SELECT id, maintainer_id, github_repository_id, github_installation_id,
+              owner, name, full_name, merge_permission, merge_method, review_strictness,
+              custom_guidance, connected_mcp_json, active, created_at, updated_at
+       FROM repos
+       WHERE maintainer_id = ?
+         AND active = 1
+       ORDER BY full_name COLLATE NOCASE, id`
+    )
+    .bind(maintainerId)
+    .all<RepositoryRow>();
+
+  return result.results;
+}
+
+export async function synchronizeInstallationRepositories(
+  database: D1Database,
+  maintainerId: number,
+  installationId: number,
+  repositories: InstallationRepositoryInput[]
+): Promise<void> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(installationId, "GitHub installation ID");
+  assertUniqueRepositoryInputs(repositories, installationId);
+
+  const statements = [
+    database
+      .prepare(
+        `UPDATE repos
+         SET active = 0,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE maintainer_id = ?
+           AND github_installation_id = ?
+           AND active = 1`
+      )
+      .bind(maintainerId, installationId),
+    ...repositories.map((repository) => repositoryUpsertStatement(
+      database,
+      maintainerId,
+      repository
+    ))
+  ];
+
+  await database.batch(statements);
+}
+
+export async function deactivateInstallationRepositories(
+  database: D1Database,
+  maintainerId: number,
+  installationId: number,
+  repositoryIds: number[]
+): Promise<void> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(installationId, "GitHub installation ID");
+  assertUniquePositiveIntegers(repositoryIds, "GitHub repository ID");
+
+  if (repositoryIds.length === 0) {
+    return;
+  }
+
+  await database.batch(
+    repositoryIds.map((repositoryId) =>
+      database
+        .prepare(
+          `UPDATE repos
+           SET active = 0,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE maintainer_id = ?
+             AND github_installation_id = ?
+             AND github_repository_id = ?
+             AND active = 1`
+        )
+        .bind(maintainerId, installationId, repositoryId)
+    )
+  );
 }
 
 export async function updateRepositoryConfig(
@@ -655,6 +741,80 @@ function assertPositiveSafeInteger(value: number, label: string): void {
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new TypeError(`${label} must be a positive integer`);
   }
+}
+
+function assertUniqueRepositoryInputs(
+  repositories: InstallationRepositoryInput[],
+  installationId: number
+): void {
+  const repositoryIds = new Set<number>();
+  const fullNames = new Set<string>();
+
+  for (const repository of repositories) {
+    assertPositiveSafeInteger(repository.repositoryId, "GitHub repository ID");
+    assertPositiveSafeInteger(repository.installationId, "GitHub installation ID");
+    assertNonEmpty(repository.owner, "Repository owner");
+    assertNonEmpty(repository.name, "Repository name");
+    assertNonEmpty(repository.fullName, "Repository full name");
+
+    if (repository.installationId !== installationId) {
+      throw new TypeError("Repository installation ID must match the synchronized installation");
+    }
+
+    const normalizedFullName = repository.fullName.toLowerCase();
+    if (repositoryIds.has(repository.repositoryId) || fullNames.has(normalizedFullName)) {
+      throw new TypeError("Installation repository list must not contain duplicates");
+    }
+
+    repositoryIds.add(repository.repositoryId);
+    fullNames.add(normalizedFullName);
+  }
+}
+
+function assertUniquePositiveIntegers(values: number[], label: string): void {
+  const seen = new Set<number>();
+
+  for (const value of values) {
+    assertPositiveSafeInteger(value, label);
+    if (seen.has(value)) {
+      throw new TypeError(`${label} list must not contain duplicates`);
+    }
+    seen.add(value);
+  }
+}
+
+function repositoryUpsertStatement(
+  database: D1Database,
+  maintainerId: number,
+  input: InstallationRepositoryInput
+): D1PreparedStatement {
+  return database
+    .prepare(
+      `INSERT INTO repos (
+         maintainer_id,
+         github_repository_id,
+         github_installation_id,
+         owner,
+         name,
+         full_name
+       )
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (maintainer_id, github_repository_id) DO UPDATE SET
+         github_installation_id = excluded.github_installation_id,
+         owner = excluded.owner,
+         name = excluded.name,
+         full_name = excluded.full_name,
+         active = 1,
+         updated_at = CURRENT_TIMESTAMP`
+    )
+    .bind(
+      maintainerId,
+      input.repositoryId,
+      input.installationId,
+      input.owner,
+      input.name,
+      input.fullName
+    );
 }
 
 function assertOptionalPositiveSafeInteger(value: number | null | undefined, label: string): void {

@@ -5,13 +5,16 @@ import {
   addAgentMemory,
   claimPullRequestDecision,
   completePullRequestDecision,
+  deactivateInstallationRepositories,
   findIssueAssignment,
   findPullRequestEvent,
   findPullRequestEventByHeadSha,
   findRepositoryByFullName,
+  listActiveRepositories,
   listAgentMemory,
   updateRepositoryConfig,
   updatePullRequestCiStatus,
+  synchronizeInstallationRepositories,
   upsertIssueAssignment,
   upsertPullRequestEvent,
   upsertRepository
@@ -110,6 +113,74 @@ test("uses tenant scope when finding a repository by full name", async () => {
     repository
   );
   assert.deepEqual(database.statements[0].bindings, [1, "K1NGD4VID/Mergekeeper-V2"]);
+});
+
+test("lists active repositories in a stable tenant-scoped order", async () => {
+  const database = createDatabase({ allResults: [result({ results: [repository] })] });
+
+  assert.deepEqual(await listActiveRepositories(database, 1), [repository]);
+  assert.deepEqual(database.statements[0].bindings, [1]);
+  assert.match(database.statements[0].sql, /active = 1/);
+  assert.match(database.statements[0].sql, /ORDER BY full_name/);
+});
+
+test("synchronizes an installation repository inventory without overwriting settings", async () => {
+  const database = createDatabase();
+
+  await synchronizeInstallationRepositories(database, 1, 154187830, [
+    {
+      repositoryId: 987654,
+      installationId: 154187830,
+      owner: "K1NGD4VID",
+      name: "Mergekeeper-V2",
+      fullName: "K1NGD4VID/Mergekeeper-V2"
+    }
+  ]);
+
+  assert.equal(database.batches.length, 1);
+  assert.equal(database.batches[0].length, 2);
+  assert.deepEqual(database.statements[0].bindings, [1, 154187830]);
+  assert.equal(database.statements[1].sql.includes("merge_permission ="), false);
+  assert.deepEqual(database.statements[1].bindings, [
+    1,
+    987654,
+    154187830,
+    "K1NGD4VID",
+    "Mergekeeper-V2",
+    "K1NGD4VID/Mergekeeper-V2"
+  ]);
+});
+
+test("deactivates only removed repositories from the maintainer installation", async () => {
+  const database = createDatabase();
+
+  await deactivateInstallationRepositories(database, 1, 154187830, [987654, 876543]);
+
+  assert.equal(database.batches.length, 1);
+  assert.equal(database.batches[0].length, 2);
+  assert.deepEqual(database.statements[0].bindings, [1, 154187830, 987654]);
+  assert.deepEqual(database.statements[1].bindings, [1, 154187830, 876543]);
+});
+
+test("rejects mismatched or duplicate installation repository inventory", async () => {
+  const database = createDatabase();
+  const input = {
+    repositoryId: 987654,
+    installationId: 999,
+    owner: "K1NGD4VID",
+    name: "Mergekeeper-V2",
+    fullName: "K1NGD4VID/Mergekeeper-V2"
+  };
+
+  await assert.rejects(
+    synchronizeInstallationRepositories(database, 1, 154187830, [input]),
+    /must match/
+  );
+  await assert.rejects(
+    deactivateInstallationRepositories(database, 1, 154187830, [987654, 987654]),
+    /duplicates/
+  );
+  assert.equal(database.statements.length, 0);
 });
 
 test("upserts and reads Telegram assignment memory by tenant and repo", async () => {
@@ -297,6 +368,7 @@ test("rejects unbounded memory reads", async () => {
 function createDatabase({ firstResults = [], runResults = [], allResults = [] } = {}) {
   const database = {
     statements: [],
+    batches: [],
     prepare(sql) {
       const statement = {
         sql,
@@ -318,6 +390,10 @@ function createDatabase({ firstResults = [], runResults = [], allResults = [] } 
 
       database.statements.push(statement);
       return statement;
+    },
+    async batch(statements) {
+      database.batches.push(statements);
+      return statements.map(() => result({ changes: 1 }));
     }
   };
 
