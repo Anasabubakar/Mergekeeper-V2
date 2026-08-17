@@ -11,9 +11,12 @@ import {
   clearAiProviderSetup,
   configureAiProvider,
   createAiProviderSetup,
+  createCustomAiProviderSetup,
   findActiveAiProviderSetup,
   getAiProviderStatus,
-  loadAiProviderConfig
+  loadAiProviderConfig,
+  setAiProviderSetupBaseUrl,
+  setAiProviderSetupModel
 } from "../src/db/ai-provider.ts";
 
 const encryptionKey = Buffer.from("a".repeat(32)).toString("base64url");
@@ -122,6 +125,7 @@ test("creates, reads, and clears a ten-minute provider setup session", async () 
   const database = createDatabase({
     firstResults: [
       {
+        stage: "api_key",
         base_url: "https://agentrouter.org/v1",
         model: "gpt-5.6-sol",
         expires_at: "2026-08-16T12:10:00.000Z"
@@ -138,6 +142,7 @@ test("creates, reads, and clears a ten-minute provider setup session", async () 
       now
     ),
     {
+      stage: "api_key",
       baseUrl: "https://agentrouter.org/v1",
       model: "gpt-5.6-sol",
       expiresAt: "2026-08-16T12:10:00.000Z"
@@ -150,6 +155,7 @@ test("creates, reads, and clears a ten-minute provider setup session", async () 
     "2026-08-16T12:10:00.000Z"
   ]);
   assert.deepEqual(await findActiveAiProviderSetup(database, 7, now), {
+    stage: "api_key",
     baseUrl: "https://agentrouter.org/v1",
     model: "gpt-5.6-sol",
     expiresAt: "2026-08-16T12:10:00.000Z"
@@ -157,6 +163,42 @@ test("creates, reads, and clears a ten-minute provider setup session", async () 
   assert.deepEqual(database.statements[1].bindings, [7, "2026-08-16T12:00:00.000Z"]);
   await clearAiProviderSetup(database, 7);
   assert.deepEqual(database.statements[2].bindings, [7]);
+});
+
+test("advances a tenant-scoped custom provider setup through URL and model stages", async () => {
+  const now = new Date("2026-08-16T12:00:00.000Z");
+  const database = createDatabase({
+    runResults: [
+      result({ changes: 1 }),
+      result({ changes: 1 }),
+      result({ changes: 1 })
+    ]
+  });
+
+  assert.deepEqual(await createCustomAiProviderSetup(database, 7, now), {
+    stage: "base_url",
+    baseUrl: null,
+    model: null,
+    expiresAt: "2026-08-16T12:10:00.000Z"
+  });
+  assert.deepEqual(database.statements[0].bindings, [7, "2026-08-16T12:10:00.000Z"]);
+
+  assert.equal(
+    await setAiProviderSetupBaseUrl(database, 7, "https://api.example.com/v1/", now),
+    "https://api.example.com/v1"
+  );
+  assert.deepEqual(database.statements[1].bindings, [
+    "https://api.example.com/v1",
+    7,
+    "2026-08-16T12:00:00.000Z"
+  ]);
+
+  assert.equal(await setAiProviderSetupModel(database, 7, "model-name", now), "model-name");
+  assert.deepEqual(database.statements[2].bindings, [
+    "model-name",
+    7,
+    "2026-08-16T12:00:00.000Z"
+  ]);
 });
 
 function createDatabase({ firstResults = [], runResults = [] } = {}) {

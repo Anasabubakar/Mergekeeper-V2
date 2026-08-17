@@ -57,6 +57,10 @@ export async function handleAiProviderTelegramInput(
     return null;
   }
 
+  if (setup.stage !== "api_key") {
+    return null;
+  }
+
   let configured;
   try {
     configured = await configureAiProvider(env.DB, input.maintainerId, {

@@ -26,9 +26,10 @@ export interface AiProviderStatus {
   model: string;
 }
 
-export interface AiProviderSetupSession extends AiProviderStatus {
-  expiresAt: string;
-}
+export type AiProviderSetupSession =
+  | { stage: "base_url"; baseUrl: null; model: null; expiresAt: string }
+  | { stage: "model"; baseUrl: string; model: null; expiresAt: string }
+  | { stage: "api_key"; baseUrl: string; model: string; expiresAt: string };
 
 interface AiProviderRow {
   ai_base_url: string | null;
@@ -84,7 +85,7 @@ export async function createAiProviderSetup(
   maintainerId: number,
   input: AiProviderStatus,
   now = new Date()
-): Promise<AiProviderSetupSession> {
+): Promise<Extract<AiProviderSetupSession, { stage: "api_key" }>> {
   assertMaintainerId(maintainerId);
   assertValidDate(now);
   const { baseUrl, model } = normalizeAiProviderDetails(input);
@@ -92,9 +93,10 @@ export async function createAiProviderSetup(
 
   await database
     .prepare(
-      `INSERT INTO ai_provider_setup_sessions (maintainer_id, base_url, model, expires_at)
-       VALUES (?, ?, ?, ?)
+      `INSERT INTO ai_provider_setup_sessions (maintainer_id, stage, base_url, model, expires_at)
+       VALUES (?, 'api_key', ?, ?, ?)
        ON CONFLICT (maintainer_id) DO UPDATE SET
+         stage = excluded.stage,
          base_url = excluded.base_url,
          model = excluded.model,
          expires_at = excluded.expires_at,
@@ -103,7 +105,75 @@ export async function createAiProviderSetup(
     .bind(maintainerId, baseUrl, model, expiresAt)
     .run();
 
-  return { baseUrl, model, expiresAt };
+  return { stage: "api_key", baseUrl, model, expiresAt };
+}
+
+export async function createCustomAiProviderSetup(
+  database: D1Database,
+  maintainerId: number,
+  now = new Date()
+): Promise<Extract<AiProviderSetupSession, { stage: "base_url" }>> {
+  assertMaintainerId(maintainerId);
+  assertValidDate(now);
+  const expiresAt = new Date(now.getTime() + AI_PROVIDER_SETUP_TTL_MS).toISOString();
+
+  await database
+    .prepare(
+      `INSERT INTO ai_provider_setup_sessions (maintainer_id, stage, base_url, model, expires_at)
+       VALUES (?, 'base_url', NULL, NULL, ?)
+       ON CONFLICT (maintainer_id) DO UPDATE SET
+         stage = excluded.stage,
+         base_url = NULL,
+         model = NULL,
+         expires_at = excluded.expires_at,
+         updated_at = CURRENT_TIMESTAMP`
+    )
+    .bind(maintainerId, expiresAt)
+    .run();
+
+  return { stage: "base_url", baseUrl: null, model: null, expiresAt };
+}
+
+export async function setAiProviderSetupBaseUrl(
+  database: D1Database,
+  maintainerId: number,
+  value: string,
+  now = new Date()
+): Promise<string | null> {
+  assertMaintainerId(maintainerId);
+  assertValidDate(now);
+  const baseUrl = normalizeBaseUrl(value);
+  const result = await database
+    .prepare(
+      `UPDATE ai_provider_setup_sessions
+       SET stage = 'model', base_url = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE maintainer_id = ? AND stage = 'base_url' AND expires_at > ?`
+    )
+    .bind(baseUrl, maintainerId, now.toISOString())
+    .run();
+
+  return result.meta.changes === 1 ? baseUrl : null;
+}
+
+export async function setAiProviderSetupModel(
+  database: D1Database,
+  maintainerId: number,
+  value: string,
+  now = new Date()
+): Promise<string | null> {
+  assertMaintainerId(maintainerId);
+  assertValidDate(now);
+  const model = normalizeModel(value);
+  const result = await database
+    .prepare(
+      `UPDATE ai_provider_setup_sessions
+       SET stage = 'api_key', model = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE maintainer_id = ? AND stage = 'model' AND expires_at > ?`
+    )
+    .bind(model, maintainerId, now.toISOString())
+    .run();
+
+  return result.meta.changes === 1 ? model : null;
 }
 
 export async function findActiveAiProviderSetup(
@@ -116,23 +186,41 @@ export async function findActiveAiProviderSetup(
 
   const row = await database
     .prepare(
-      `SELECT base_url, model, expires_at
+      `SELECT stage, base_url, model, expires_at
        FROM ai_provider_setup_sessions
        WHERE maintainer_id = ?
          AND expires_at > ?`
     )
     .bind(maintainerId, now.toISOString())
-    .first<{ base_url: string; model: string; expires_at: string }>();
+    .first<{
+      stage: "base_url" | "model" | "api_key";
+      base_url: string | null;
+      model: string | null;
+      expires_at: string;
+    }>();
 
   if (row === null) {
     return null;
   }
 
-  return {
-    baseUrl: row.base_url,
-    model: row.model,
-    expiresAt: row.expires_at
-  };
+  if (row.stage === "base_url" && row.base_url === null && row.model === null) {
+    return { stage: row.stage, baseUrl: null, model: null, expiresAt: row.expires_at };
+  }
+
+  if (row.stage === "model" && row.base_url !== null && row.model === null) {
+    return { stage: row.stage, baseUrl: row.base_url, model: null, expiresAt: row.expires_at };
+  }
+
+  if (row.stage === "api_key" && row.base_url !== null && row.model !== null) {
+    return {
+      stage: row.stage,
+      baseUrl: row.base_url,
+      model: row.model,
+      expiresAt: row.expires_at
+    };
+  }
+
+  throw new Error("AI provider setup session is inconsistent");
 }
 
 export async function clearAiProviderSetup(

@@ -605,6 +605,7 @@ test("encrypts a pending AI key and deletes its Telegram message", async () => {
     firstResults: [
       rootMaintainer,
       {
+        stage: "api_key",
         base_url: "https://agentrouter.org/v1",
         model: "gpt-5.6-sol",
         expires_at: "2026-08-16T12:10:00.000Z"
