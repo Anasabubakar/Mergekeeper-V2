@@ -651,6 +651,72 @@ test("warns on GitHub and Telegram when the review finds the PR out of scope", a
   assert.equal(finalInsert.bindings[13], "abc123");
 });
 
+test("does not log provider-controlled review errors", async () => {
+  const providerApiKey = "sk-test-provider-key";
+  const encryptedProviderKey = await encryptProviderApiKey(providerApiKey, {
+    maintainerId: 7,
+    encryptionKey
+  });
+  const database = createDatabase(reviewDatabaseResults(encryptedProviderKey));
+  const kv = createKv();
+  const errors = [];
+  const originalConsoleError = console.error;
+  console.error = (...arguments_) => {
+    errors.push(arguments_.join(" "));
+  };
+
+  try {
+    await handleGitHubWebhook(
+      createRequest(createSingleIssuePayload()),
+      {
+        DB: database,
+        AI_CONFIG_ENCRYPTION_KEY: encryptionKey,
+        GITHUB_APP_ID: "4355710",
+        GITHUB_APP_PRIVATE_KEY: privateKey,
+        GITHUB_WEBHOOK_SECRET: secret,
+        KV: kv,
+        TELEGRAM_BOT_TOKEN: "1234567890:telegram-test-token"
+      },
+      {
+        githubFetcher: async (input, init) => {
+          const request = new Request(input, init);
+
+          if (request.url.endsWith("/access_tokens")) {
+            return Response.json(
+              {
+                token: "ghs_example-installation-token",
+                expires_at: "2026-08-16T13:00:00Z"
+              },
+              { status: 201 }
+            );
+          }
+
+          if (request.url.endsWith("/issues/42")) {
+            return issueResponse();
+          }
+
+          return new Response("diff --git a/src/state.ts b/src/state.ts\n+await saveReview();");
+        },
+        aiFetcher: async () =>
+          Response.json(
+            { error: { message: `Provider echoed ${providerApiKey}` } },
+            { status: 503 }
+          ),
+        telegramFetcher: async () =>
+          Response.json({ ok: true, result: { message_id: 82 } })
+      }
+    );
+  } finally {
+    console.error = originalConsoleError;
+  }
+
+  const reviewError = errors.find((entry) => entry.includes('"log":"pull_request_review_failed"'));
+  assert.ok(reviewError);
+  assert.equal(reviewError.includes(providerApiKey), false);
+  assert.match(reviewError, /"message":"ai_provider_review_failed"/);
+  assert.match(reviewError, /"providerStatus":503/);
+});
+
 test("requests changes on the reviewed head when an in-scope review finds a blocker", async () => {
   const encryptedProviderKey = await encryptProviderApiKey("sk-test-provider-key", {
     maintainerId: 7,

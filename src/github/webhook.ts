@@ -16,6 +16,7 @@ import {
 import { loadAiProviderConfig } from "../db/ai-provider.ts";
 import { determineAssignmentStatus } from "../review/assignment-status.ts";
 import {
+  AiProviderError,
   reviewPullRequest,
   type PullRequestReviewResult
 } from "../review/llm-review.ts";
@@ -816,13 +817,20 @@ async function handlePullRequestEvent(
         });
       }
     } catch (error) {
+      const providerError = error instanceof AiProviderError ? error : null;
       console.error(
         JSON.stringify({
           log: "pull_request_review_failed",
           delivery,
           repository: fullName,
           pullRequestNumber,
-          message: error instanceof Error ? error.message : "unknown_error"
+          message:
+            providerError === null
+              ? error instanceof Error
+                ? error.message
+                : "unknown_error"
+              : "ai_provider_review_failed",
+          providerStatus: providerError?.status ?? null
         })
       );
       await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
