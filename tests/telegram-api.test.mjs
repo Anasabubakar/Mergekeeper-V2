@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  answerTelegramCallbackQuery,
   deleteTelegramMessage,
+  editTelegramMessage,
   getTelegramBot,
   sendTelegramMessage,
+  setTelegramCommands,
   setTelegramWebhook,
   TelegramApiError
 } from "../src/telegram/bot-api.ts";
@@ -33,7 +36,7 @@ test("validates a bot with getMe", async () => {
   assert.equal(capturedRequest.method, "POST");
 });
 
-test("configures a webhook with only message updates", async () => {
+test("configures a webhook for messages and callback queries", async () => {
   let capturedRequest;
   const fetcher = async (input, init) => {
     capturedRequest = new Request(input, init);
@@ -51,10 +54,58 @@ test("configures a webhook with only message updates", async () => {
   );
 
   assert.deepEqual(await capturedRequest.json(), {
-    allowed_updates: ["message"],
+    allowed_updates: ["message", "callback_query"],
     secret_token: "webhook-secret",
     url: "https://mergekeeper-v2.example.workers.dev/webhooks/telegram"
   });
+});
+
+test("sends and edits messages with inline keyboards", async () => {
+  const requests = [];
+  const fetcher = async (input, init) => {
+    requests.push(new Request(input, init));
+    return Response.json({ ok: true, result: { message_id: 77 } });
+  };
+  const replyMarkup = {
+    inline_keyboard: [[{ text: "Repositories", callback_data: "repo:owners" }]]
+  };
+
+  await sendTelegramMessage({ token, chatId: 6276900263, text: "Menu", replyMarkup, fetcher });
+  await editTelegramMessage({
+    token,
+    chatId: 6276900263,
+    messageId: 77,
+    text: "Updated",
+    replyMarkup,
+    fetcher
+  });
+
+  assert.deepEqual(await requests[0].json(), {
+    chat_id: 6276900263,
+    text: "Menu",
+    reply_markup: replyMarkup
+  });
+  assert.deepEqual(await requests[1].json(), {
+    chat_id: 6276900263,
+    message_id: 77,
+    text: "Updated",
+    reply_markup: replyMarkup
+  });
+});
+
+test("answers callback queries and registers the command menu", async () => {
+  const requests = [];
+  const fetcher = async (input, init) => {
+    requests.push(new Request(input, init));
+    return Response.json({ ok: true, result: true });
+  };
+  const commands = [{ command: "help", description: "Show available commands" }];
+
+  await answerTelegramCallbackQuery({ token, callbackQueryId: "callback-1", fetcher });
+  await setTelegramCommands({ token, commands, fetcher });
+
+  assert.deepEqual(await requests[0].json(), { callback_query_id: "callback-1" });
+  assert.deepEqual(await requests[1].json(), { commands });
 });
 
 test("sends plain text messages", async () => {

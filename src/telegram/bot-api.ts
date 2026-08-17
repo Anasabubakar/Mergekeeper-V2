@@ -23,6 +23,20 @@ export type TelegramBot = {
   username: string | null;
 };
 
+export type TelegramInlineKeyboardButton = {
+  text: string;
+  callback_data: string;
+};
+
+export type TelegramReplyMarkup = {
+  inline_keyboard: TelegramInlineKeyboardButton[][];
+};
+
+export type TelegramBotCommand = {
+  command: string;
+  description: string;
+};
+
 export class TelegramApiError extends Error {
   readonly errorCode: number | null;
 
@@ -61,7 +75,7 @@ export async function setTelegramWebhook({
   token,
   url,
   secretToken,
-  allowedUpdates = ["message"],
+  allowedUpdates = ["message", "callback_query"],
   fetcher = fetch
 }: {
   token: string;
@@ -92,17 +106,23 @@ export async function sendTelegramMessage({
   token,
   chatId,
   text,
+  replyMarkup,
   fetcher = fetch
 }: {
   token: string;
   chatId: number | string;
   text: string;
+  replyMarkup?: TelegramReplyMarkup;
   fetcher?: typeof fetch;
 }): Promise<{ messageId: number }> {
   const result = await callTelegramApi({
     token,
     method: "sendMessage",
-    body: { chat_id: chatId, text },
+    body: {
+      chat_id: chatId,
+      text,
+      ...(replyMarkup === undefined ? {} : { reply_markup: replyMarkup })
+    },
     fetcher
   });
 
@@ -111,6 +131,91 @@ export async function sendTelegramMessage({
   }
 
   return { messageId: result.message_id };
+}
+
+export async function editTelegramMessage({
+  token,
+  chatId,
+  messageId,
+  text,
+  replyMarkup,
+  fetcher = fetch
+}: {
+  token: string;
+  chatId: number | string;
+  messageId: number;
+  text: string;
+  replyMarkup?: TelegramReplyMarkup;
+  fetcher?: typeof fetch;
+}): Promise<{ messageId: number }> {
+  const result = await callTelegramApi({
+    token,
+    method: "editMessageText",
+    body: {
+      chat_id: chatId,
+      message_id: messageId,
+      text,
+      ...(replyMarkup === undefined ? {} : { reply_markup: replyMarkup })
+    },
+    fetcher
+  });
+
+  if (!isRecord(result) || typeof result.message_id !== "number") {
+    throw new TelegramApiError("Telegram editMessageText response was malformed", null);
+  }
+
+  return { messageId: result.message_id };
+}
+
+export async function answerTelegramCallbackQuery({
+  token,
+  callbackQueryId,
+  text,
+  fetcher = fetch
+}: {
+  token: string;
+  callbackQueryId: string;
+  text?: string;
+  fetcher?: typeof fetch;
+}): Promise<true> {
+  const result = await callTelegramApi({
+    token,
+    method: "answerCallbackQuery",
+    body: {
+      callback_query_id: callbackQueryId,
+      ...(text === undefined ? {} : { text })
+    },
+    fetcher
+  });
+
+  if (result !== true) {
+    throw new TelegramApiError("Telegram answerCallbackQuery response was malformed", null);
+  }
+
+  return true;
+}
+
+export async function setTelegramCommands({
+  token,
+  commands,
+  fetcher = fetch
+}: {
+  token: string;
+  commands: TelegramBotCommand[];
+  fetcher?: typeof fetch;
+}): Promise<true> {
+  const result = await callTelegramApi({
+    token,
+    method: "setMyCommands",
+    body: { commands },
+    fetcher
+  });
+
+  if (result !== true) {
+    throw new TelegramApiError("Telegram setMyCommands response was malformed", null);
+  }
+
+  return true;
 }
 
 export async function deleteTelegramMessage({
