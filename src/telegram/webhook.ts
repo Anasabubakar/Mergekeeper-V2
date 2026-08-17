@@ -19,6 +19,7 @@ import {
 } from "../db/telegram-input.ts";
 import {
   AGENTROUTER_REFERRAL_URL,
+  handleAiProviderTelegramCallback,
   handleAiProviderTelegramInput
 } from "./ai-provider.ts";
 import {
@@ -147,6 +148,22 @@ export async function handleTelegramWebhook(
         callbackQueryId: metadata.callbackQueryId,
         fetcher: dependencies.telegramFetcher
       });
+      const aiHandled = await handleAiProviderTelegramCallback(
+        {
+          data: callbackData,
+          messageId: metadata.messageId,
+          maintainerId: maintainer.id,
+          chatId: metadata.chatId,
+          now
+        },
+        env,
+        dependencies.telegramFetcher
+      );
+
+      if (aiHandled !== null) {
+        return jsonResponse({ accepted: true, handled: aiHandled }, 202);
+      }
+
       const aiConfigured = maintainer.ai_api_key_ciphertext !== null;
       const handled = await handleRepositoryMenuCallback({
         data: callbackData,

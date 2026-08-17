@@ -44,6 +44,7 @@ export async function sendTelegramHelp({
     replyMarkup: {
       inline_keyboard: [
         [{ text: "Repository settings", callback_data: `${CALLBACK_PREFIX}owners` }],
+        [{ text: "AI provider", callback_data: `${CALLBACK_PREFIX}ai:show` }],
         [{ text: "Status", callback_data: `${CALLBACK_PREFIX}status` }]
       ]
     },

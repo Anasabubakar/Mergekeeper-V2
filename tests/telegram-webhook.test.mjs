@@ -57,6 +57,10 @@ test("shows a command guide for /start", async () => {
   assert.deepEqual(await response.json(), { accepted: true, handled: "start" });
   assert.match(messages[0].text, /MergeKeeper commands/);
   assert.match(messages[0].text, /\/repo - Repository settings/);
+  assert.equal(
+    messages[0].reply_markup.inline_keyboard[1][0].callback_data,
+    "mk:ai:show"
+  );
 });
 
 test("handles an authorized repository callback and edits its settings", async () => {
@@ -570,8 +574,244 @@ test("recommends AgentRouter when AI provider configuration is missing", async (
   assert.equal(response.status, 202);
   assert.deepEqual(await response.json(), { accepted: true, handled: "ai_status" });
   assert.match(messages[0].text, /AI provider - not configured/);
-  assert.match(messages[0].text, /https:\/\/agentrouter\.org\/register\?aff=LSWT/);
-  assert.match(messages[0].text, /\/ai agentrouter/);
+  assert.deepEqual(messages[0].reply_markup.inline_keyboard, [
+    [{ text: "Use AgentRouter", callback_data: "mk:ai:agentrouter" }],
+    [{
+      text: "Get AgentRouter API key",
+      url: "https://agentrouter.org/register?aff=LSWT"
+    }],
+    [{ text: "Custom provider", callback_data: "mk:ai:custom" }]
+  ]);
+});
+
+test("opens AI provider settings from the help menu button", async () => {
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(createCallbackUpdate(6276900263, "mk:ai:show")),
+    { ...env, DB: createDatabase({ firstResults: [rootMaintainer, null] }) },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.deepEqual(await response.json(), { accepted: true, handled: "ai_status" });
+  assert.equal(messages[0].method, "answerCallbackQuery");
+  assert.equal(messages[1].method, "editMessageText");
+  assert.match(messages[1].text, /AI provider - not configured/);
+});
+
+test("starts AgentRouter setup from the clickable AI menu", async () => {
+  const database = createDatabase({ firstResults: [rootMaintainer] });
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(createCallbackUpdate(6276900263, "mk:ai:agentrouter")),
+    { ...env, DB: database },
+    {
+      now: new Date("2026-08-16T12:00:00.000Z"),
+      telegramFetcher: createTelegramFetcher(messages)
+    }
+  );
+
+  assert.deepEqual(await response.json(), { accepted: true, handled: "ai_setup_started" });
+  assert.equal(messages[0].method, "answerCallbackQuery");
+  assert.equal(messages[1].method, "editMessageText");
+  assert.match(messages[1].text, /awaiting API key/);
+  assert.equal(
+    messages[1].reply_markup.inline_keyboard[0][0].callback_data,
+    "mk:ai:cancel"
+  );
+});
+
+test("guides a custom AI provider through URL, model, and API key stages", async () => {
+  const startDatabase = createDatabase({ firstResults: [rootMaintainer] });
+  const startMessages = [];
+  const startResponse = await handleTelegramWebhook(
+    createRequest(createCallbackUpdate(6276900263, "mk:ai:custom")),
+    { ...env, DB: startDatabase },
+    {
+      now: new Date("2026-08-16T12:00:00.000Z"),
+      telegramFetcher: createTelegramFetcher(startMessages)
+    }
+  );
+
+  assert.deepEqual(await startResponse.json(), {
+    accepted: true,
+    handled: "ai_custom_setup_started"
+  });
+  assert.match(startMessages[1].text, /Send the HTTPS base URL/);
+
+  const baseUrlDatabase = createDatabase({
+    firstResults: [
+      rootMaintainer,
+      {
+        stage: "base_url",
+        base_url: null,
+        model: null,
+        expires_at: "2026-08-16T12:10:00.000Z"
+      }
+    ]
+  });
+  const baseUrlMessages = [];
+  const baseUrlResponse = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "https://api.example.com/v1/")),
+    { ...env, DB: baseUrlDatabase },
+    {
+      now: new Date("2026-08-16T12:01:00.000Z"),
+      telegramFetcher: createTelegramFetcher(baseUrlMessages)
+    }
+  );
+
+  assert.deepEqual(await baseUrlResponse.json(), {
+    accepted: true,
+    handled: "ai_base_url_saved"
+  });
+  assert.match(baseUrlMessages[0].text, /Send the model name/);
+  const baseUrlUpdate = baseUrlDatabase.statements.find((statement) =>
+    statement.sql.includes("SET stage = 'model'")
+  );
+  assert.deepEqual(baseUrlUpdate.bindings, [
+    "https://api.example.com/v1",
+    1,
+    "2026-08-16T12:01:00.000Z"
+  ]);
+
+  const modelDatabase = createDatabase({
+    firstResults: [
+      rootMaintainer,
+      {
+        stage: "model",
+        base_url: "https://api.example.com/v1",
+        model: null,
+        expires_at: "2026-08-16T12:10:00.000Z"
+      }
+    ]
+  });
+  const modelMessages = [];
+  const modelResponse = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "example-model")),
+    { ...env, DB: modelDatabase },
+    {
+      now: new Date("2026-08-16T12:02:00.000Z"),
+      telegramFetcher: createTelegramFetcher(modelMessages)
+    }
+  );
+
+  assert.deepEqual(await modelResponse.json(), {
+    accepted: true,
+    handled: "ai_model_saved"
+  });
+  assert.match(modelMessages[0].text, /awaiting API key/);
+  const modelUpdate = modelDatabase.statements.find((statement) =>
+    statement.sql.includes("SET stage = 'api_key'")
+  );
+  assert.deepEqual(modelUpdate.bindings, [
+    "example-model",
+    1,
+    "2026-08-16T12:02:00.000Z"
+  ]);
+});
+
+test("rejects a non-HTTPS custom provider URL without advancing setup", async () => {
+  const database = createDatabase({
+    firstResults: [
+      rootMaintainer,
+      {
+        stage: "base_url",
+        base_url: null,
+        model: null,
+        expires_at: "2026-08-16T12:10:00.000Z"
+      }
+    ]
+  });
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "http://api.example.com/v1")),
+    { ...env, DB: database },
+    {
+      now: new Date("2026-08-16T12:01:00.000Z"),
+      telegramFetcher: createTelegramFetcher(messages)
+    }
+  );
+
+  assert.deepEqual(await response.json(), {
+    accepted: true,
+    handled: "ai_custom_setup_started"
+  });
+  assert.match(messages[0].text, /Base URL rejected/);
+  assert.equal(
+    database.statements.some((statement) => statement.sql.includes("SET stage = 'model'")),
+    false
+  );
+});
+
+test("rejects a custom provider model with spaces without advancing setup", async () => {
+  const database = createDatabase({
+    firstResults: [
+      rootMaintainer,
+      {
+        stage: "model",
+        base_url: "https://api.example.com/v1",
+        model: null,
+        expires_at: "2026-08-16T12:10:00.000Z"
+      }
+    ]
+  });
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "model with spaces")),
+    { ...env, DB: database },
+    {
+      now: new Date("2026-08-16T12:02:00.000Z"),
+      telegramFetcher: createTelegramFetcher(messages)
+    }
+  );
+
+  assert.deepEqual(await response.json(), {
+    accepted: true,
+    handled: "ai_base_url_saved"
+  });
+  assert.match(messages[0].text, /Model rejected/);
+  assert.equal(
+    database.statements.some((statement) => statement.sql.includes("SET stage = 'api_key'")),
+    false
+  );
+});
+
+test("cancels clickable AI setup and returns to the provider menu", async () => {
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(createCallbackUpdate(6276900263, "mk:ai:cancel")),
+    { ...env, DB: createDatabase({ firstResults: [rootMaintainer, null] }) },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.deepEqual(await response.json(), {
+    accepted: true,
+    handled: "ai_setup_cancelled"
+  });
+  assert.match(messages[1].text, /AI provider - not configured/);
+});
+
+test("clears AI credentials from the clickable provider menu", async () => {
+  const configuredMaintainer = {
+    ...rootMaintainer,
+    ai_api_key_ciphertext: "ciphertext"
+  };
+  const messages = [];
+  const database = createDatabase({ firstResults: [configuredMaintainer] });
+  const response = await handleTelegramWebhook(
+    createRequest(createCallbackUpdate(6276900263, "mk:ai:clear")),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.deepEqual(await response.json(), {
+    accepted: true,
+    handled: "ai_config_cleared"
+  });
+  assert.match(messages[1].text, /AI provider - not configured/);
+  assert.equal(
+    database.statements.some((statement) => statement.sql.includes("ai_api_key_ciphertext = NULL")),
+    true
+  );
 });
 
 test("starts the recommended AgentRouter setup session", async () => {

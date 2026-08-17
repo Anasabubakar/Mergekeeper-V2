@@ -67,7 +67,10 @@ test("sends and edits messages with inline keyboards", async () => {
     return Response.json({ ok: true, result: { message_id: 77 } });
   };
   const replyMarkup = {
-    inline_keyboard: [[{ text: "Repositories", callback_data: "repo:owners" }]]
+    inline_keyboard: [
+      [{ text: "Repositories", callback_data: "repo:owners" }],
+      [{ text: "Provider website", url: "https://example.com" }]
+    ]
   };
 
   await sendTelegramMessage({ token, chatId: 6276900263, text: "Menu", replyMarkup, fetcher });

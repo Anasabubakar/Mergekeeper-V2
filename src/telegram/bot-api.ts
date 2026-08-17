@@ -23,10 +23,11 @@ export type TelegramBot = {
   username: string | null;
 };
 
-export type TelegramInlineKeyboardButton = {
-  text: string;
-  callback_data: string;
-};
+export type TelegramInlineKeyboardButton = { text: string } &
+  (
+    | { callback_data: string; url?: never }
+    | { callback_data?: never; url: string }
+  );
 
 export type TelegramReplyMarkup = {
   inline_keyboard: TelegramInlineKeyboardButton[][];

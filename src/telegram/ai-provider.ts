@@ -3,16 +3,26 @@ import {
   clearAiProviderSetup,
   configureAiProvider,
   createAiProviderSetup,
+  createCustomAiProviderSetup,
   findActiveAiProviderSetup,
-  getAiProviderStatus
+  getAiProviderStatus,
+  setAiProviderSetupBaseUrl,
+  setAiProviderSetupModel,
+  type AiProviderStatus
 } from "../db/ai-provider.ts";
 import { clearTelegramInputSession } from "../db/telegram-input.ts";
-import { deleteTelegramMessage, sendTelegramMessage } from "./bot-api.ts";
+import {
+  deleteTelegramMessage,
+  editTelegramMessage,
+  sendTelegramMessage,
+  type TelegramReplyMarkup
+} from "./bot-api.ts";
 
 export const AGENTROUTER_REFERRAL_URL = "https://agentrouter.org/register?aff=LSWT";
 
 const AGENTROUTER_BASE_URL = "https://agentrouter.org/v1";
 const AGENTROUTER_RECOMMENDED_MODEL = "gpt-5.6-sol";
+const AI_CALLBACK_PREFIX = "mk:ai:";
 
 type AiProviderTelegramEnv = Pick<
   Env,
@@ -32,6 +42,9 @@ export type AiProviderTelegramResult =
   | "ai_status"
   | "ai_help"
   | "ai_setup_started"
+  | "ai_custom_setup_started"
+  | "ai_base_url_saved"
+  | "ai_model_saved"
   | "ai_setup_cancelled"
   | "ai_config_cleared"
   | "ai_configured"
@@ -57,8 +70,12 @@ export async function handleAiProviderTelegramInput(
     return null;
   }
 
-  if (setup.stage !== "api_key") {
-    return null;
+  if (setup.stage === "base_url") {
+    return saveCustomProviderBaseUrl(input, env, fetcher);
+  }
+
+  if (setup.stage === "model") {
+    return saveCustomProviderModel(input, setup.baseUrl, env, fetcher);
   }
 
   let configured;
@@ -103,6 +120,102 @@ export async function handleAiProviderTelegramInput(
   return credentialMessageDeleted ? "ai_configured" : "ai_configured_key_retained";
 }
 
+export async function handleAiProviderTelegramCallback(
+  {
+    data,
+    messageId,
+    maintainerId,
+    chatId,
+    now
+  }: {
+    data: string;
+    messageId: number;
+    maintainerId: number;
+    chatId: number;
+    now: Date;
+  },
+  env: AiProviderTelegramEnv,
+  fetcher?: typeof fetch
+): Promise<AiProviderTelegramResult | null> {
+  if (!data.startsWith(AI_CALLBACK_PREFIX)) {
+    return null;
+  }
+
+  const action = data.slice(AI_CALLBACK_PREFIX.length);
+
+  if (action === "show") {
+    const status = await getAiProviderStatus(env.DB, maintainerId);
+    await editTelegramMessage({
+      token: env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      messageId,
+      ...aiMenuView(status),
+      fetcher
+    });
+    return "ai_status";
+  }
+
+  if (action === "agentrouter") {
+    await clearTelegramInputSession(env.DB, maintainerId);
+    const setup = await createAiProviderSetup(
+      env.DB,
+      maintainerId,
+      { baseUrl: AGENTROUTER_BASE_URL, model: AGENTROUTER_RECOMMENDED_MODEL },
+      now
+    );
+    await editTelegramMessage({
+      token: env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      messageId,
+      ...awaitingApiKeyView(setup.baseUrl, setup.model),
+      fetcher
+    });
+    return "ai_setup_started";
+  }
+
+  if (action === "custom") {
+    await clearTelegramInputSession(env.DB, maintainerId);
+    await createCustomAiProviderSetup(env.DB, maintainerId, now);
+    await editTelegramMessage({
+      token: env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      messageId,
+      text: "Custom AI provider\n\nSend the HTTPS base URL in your next message.",
+      replyMarkup: cancelSetupMarkup(),
+      fetcher
+    });
+    return "ai_custom_setup_started";
+  }
+
+  if (action === "cancel") {
+    await clearAiProviderSetup(env.DB, maintainerId);
+    const status = await getAiProviderStatus(env.DB, maintainerId);
+    await editTelegramMessage({
+      token: env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      messageId,
+      ...aiMenuView(status),
+      fetcher
+    });
+    return "ai_setup_cancelled";
+  }
+
+  if (action === "clear") {
+    await clearAiProviderConfig(env.DB, maintainerId);
+    await clearAiProviderSetup(env.DB, maintainerId);
+    await editTelegramMessage({
+      token: env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      messageId,
+      ...aiMenuView(null),
+      fetcher
+    });
+    return "ai_config_cleared";
+  }
+
+  throw new TypeError("Unsupported AI provider callback data");
+}
+
 async function handleAiCommand(
   input: AiProviderTelegramInput,
   env: AiProviderTelegramEnv,
@@ -116,7 +229,7 @@ async function handleAiCommand(
     await sendTelegramMessage({
       token: env.TELEGRAM_BOT_TOKEN,
       chatId: input.chatId,
-      text: formatAiStatus(status),
+      ...aiMenuView(status),
       fetcher
     });
     return "ai_status";
@@ -148,7 +261,7 @@ async function handleAiCommand(
     await sendTelegramMessage({
       token: env.TELEGRAM_BOT_TOKEN,
       chatId: input.chatId,
-      text: "AI provider configuration cleared.",
+      ...aiMenuView(null),
       fetcher
     });
     return "ai_config_cleared";
@@ -174,7 +287,7 @@ async function handleAiCommand(
   await sendTelegramMessage({
     token: env.TELEGRAM_BOT_TOKEN,
     chatId: input.chatId,
-    text: aiHelpText(),
+    ...aiMenuView(await getAiProviderStatus(env.DB, input.maintainerId)),
     fetcher
   });
   return "ai_help";
@@ -192,10 +305,96 @@ async function startAiSetup(
   await sendTelegramMessage({
     token: env.TELEGRAM_BOT_TOKEN,
     chatId: input.chatId,
-    text: `AI provider setup - awaiting API key\nBase URL: ${setup.baseUrl}\nModel: ${setup.model}\n\nSend only the API key in your next message within 10 minutes. MergeKeeper will encrypt it and delete that message. Use /ai cancel to stop.`,
+    ...awaitingApiKeyView(setup.baseUrl, setup.model),
     fetcher
   });
   return "ai_setup_started";
+}
+
+async function saveCustomProviderBaseUrl(
+  input: AiProviderTelegramInput,
+  env: AiProviderTelegramEnv,
+  fetcher?: typeof fetch
+): Promise<"ai_custom_setup_started" | "ai_base_url_saved"> {
+  let baseUrl: string | null;
+
+  try {
+    baseUrl = await setAiProviderSetupBaseUrl(
+      env.DB,
+      input.maintainerId,
+      input.text ?? "",
+      input.now
+    );
+  } catch (error) {
+    if (!(error instanceof TypeError)) {
+      throw error;
+    }
+
+    await sendTelegramMessage({
+      token: env.TELEGRAM_BOT_TOKEN,
+      chatId: input.chatId,
+      text: "Base URL rejected. Send an HTTPS URL without credentials, query, or hash.",
+      replyMarkup: cancelSetupMarkup(),
+      fetcher
+    });
+    return "ai_custom_setup_started";
+  }
+
+  if (baseUrl === null) {
+    throw new Error("AI provider base URL setup session was not available");
+  }
+
+  await sendTelegramMessage({
+    token: env.TELEGRAM_BOT_TOKEN,
+    chatId: input.chatId,
+    text: `Custom AI provider\nBase URL: ${baseUrl}\n\nSend the model name in your next message.`,
+    replyMarkup: cancelSetupMarkup(),
+    fetcher
+  });
+  return "ai_base_url_saved";
+}
+
+async function saveCustomProviderModel(
+  input: AiProviderTelegramInput,
+  baseUrl: string,
+  env: AiProviderTelegramEnv,
+  fetcher?: typeof fetch
+): Promise<"ai_base_url_saved" | "ai_model_saved"> {
+  let model: string | null;
+
+  try {
+    model = await setAiProviderSetupModel(
+      env.DB,
+      input.maintainerId,
+      input.text ?? "",
+      input.now
+    );
+  } catch (error) {
+    if (!(error instanceof TypeError)) {
+      throw error;
+    }
+
+    await sendTelegramMessage({
+      token: env.TELEGRAM_BOT_TOKEN,
+      chatId: input.chatId,
+      text: "Model rejected. Send a single model name without spaces.",
+      replyMarkup: cancelSetupMarkup(),
+      fetcher
+    });
+    return "ai_base_url_saved";
+  }
+
+  if (model === null) {
+    throw new Error("AI provider model setup session was not available");
+  }
+
+  await sendTelegramMessage({
+    token: env.TELEGRAM_BOT_TOKEN,
+    chatId: input.chatId,
+    ...awaitingApiKeyView(baseUrl, model),
+    fetcher
+  });
+  return "ai_model_saved";
 }
 
 async function tryDeleteCredentialMessage(
@@ -228,14 +427,56 @@ async function tryDeleteCredentialMessage(
   }
 }
 
-function formatAiStatus(status: { baseUrl: string; model: string } | null): string {
-  if (status === null) {
-    return `AI provider - not configured\n\n${aiHelpText()}`;
+function aiMenuView(status: AiProviderStatus | null): {
+  text: string;
+  replyMarkup: TelegramReplyMarkup;
+} {
+  const statusText = status === null
+    ? "AI provider - not configured"
+    : [
+        "AI provider - configured",
+        `Base URL: ${status.baseUrl}`,
+        `Model: ${status.model}`
+      ].join("\n");
+  const inlineKeyboard: TelegramReplyMarkup["inline_keyboard"] = [
+    [{ text: "Use AgentRouter", callback_data: `${AI_CALLBACK_PREFIX}agentrouter` }],
+    [{ text: "Get AgentRouter API key", url: AGENTROUTER_REFERRAL_URL }],
+    [{ text: "Custom provider", callback_data: `${AI_CALLBACK_PREFIX}custom` }]
+  ];
+
+  if (status !== null) {
+    inlineKeyboard.push([
+      { text: "Clear provider", callback_data: `${AI_CALLBACK_PREFIX}clear` }
+    ]);
   }
 
-  return `AI provider - configured\nBase URL: ${status.baseUrl}\nModel: ${status.model}\n\nChange: /ai agentrouter or /ai set <https-base-url> <model>\nClear: /ai clear`;
+  return {
+    text: `${statusText}\n\nRecommended: AgentRouter with ${AGENTROUTER_RECOMMENDED_MODEL}.`,
+    replyMarkup: { inline_keyboard: inlineKeyboard }
+  };
 }
 
-function aiHelpText(): string {
-  return `Recommended provider: AgentRouter\nCreate an account: ${AGENTROUTER_REFERRAL_URL}\nConfigure recommended model: /ai agentrouter\nCustom provider: /ai set <https-base-url> <model>`;
+function awaitingApiKeyView(baseUrl: string, model: string): {
+  text: string;
+  replyMarkup: TelegramReplyMarkup;
+} {
+  return {
+    text: [
+      "AI provider setup - awaiting API key",
+      `Base URL: ${baseUrl}`,
+      `Model: ${model}`,
+      "",
+      "Send only the API key in your next message within 10 minutes.",
+      "MergeKeeper will encrypt it and delete that message."
+    ].join("\n"),
+    replyMarkup: cancelSetupMarkup()
+  };
+}
+
+function cancelSetupMarkup(): TelegramReplyMarkup {
+  return {
+    inline_keyboard: [[
+      { text: "Cancel", callback_data: `${AI_CALLBACK_PREFIX}cancel` }
+    ]]
+  };
 }
