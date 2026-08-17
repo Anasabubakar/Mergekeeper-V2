@@ -14,6 +14,10 @@ import {
   type RepositoryRow
 } from "../db/operations.ts";
 import {
+  clearTelegramInputSession,
+  getTelegramInputSession
+} from "../db/telegram-input.ts";
+import {
   AGENTROUTER_REFERRAL_URL,
   handleAiProviderTelegramInput
 } from "./ai-provider.ts";
@@ -21,7 +25,16 @@ import {
   parseAssignmentInstruction,
   type AssignmentInstruction
 } from "./assignment-instruction.ts";
-import { sendTelegramMessage } from "./bot-api.ts";
+import {
+  answerTelegramCallbackQuery,
+  sendTelegramMessage
+} from "./bot-api.ts";
+import {
+  handleRepositoryMenuCallback,
+  sendMaintainerStatus,
+  sendRepositoryOwners,
+  sendTelegramHelp
+} from "./repository-menu.ts";
 import {
   parseRepositoryCommand,
   type RepositoryCommand
@@ -116,6 +129,59 @@ export async function handleTelegramWebhook(
       });
     }
 
+    if (metadata.callbackQueryId !== null) {
+      const callbackData = metadata.callbackData;
+
+      if (callbackData === null || metadata.messageId === null) {
+        await answerTelegramCallbackQuery({
+          token: env.TELEGRAM_BOT_TOKEN,
+          callbackQueryId: metadata.callbackQueryId,
+          text: "This control is no longer available.",
+          fetcher: dependencies.telegramFetcher
+        });
+        return jsonResponse({ accepted: true, handled: "callback_invalid" }, 202);
+      }
+
+      await answerTelegramCallbackQuery({
+        token: env.TELEGRAM_BOT_TOKEN,
+        callbackQueryId: metadata.callbackQueryId,
+        fetcher: dependencies.telegramFetcher
+      });
+      const aiConfigured = maintainer.ai_api_key_ciphertext !== null;
+      const handled = await handleRepositoryMenuCallback({
+        data: callbackData,
+        messageId: metadata.messageId,
+        database: env.DB,
+        maintainerId: maintainer.id,
+        aiConfigured,
+        chatId: metadata.chatId,
+        token: env.TELEGRAM_BOT_TOKEN,
+        fetcher: dependencies.telegramFetcher
+      });
+      return jsonResponse({ accepted: true, handled }, 202);
+    }
+
+    if (command?.name === "help" || command?.name === "start") {
+      await sendTelegramHelp({
+        token: env.TELEGRAM_BOT_TOKEN,
+        chatId: metadata.chatId,
+        fetcher: dependencies.telegramFetcher
+      });
+      return jsonResponse({ accepted: true, handled: command.name === "start" ? "start" : "help" }, 202);
+    }
+
+    if (command?.name === "status") {
+      await sendMaintainerStatus({
+        database: env.DB,
+        maintainerId: maintainer.id,
+        aiConfigured: maintainer.ai_api_key_ciphertext !== null,
+        token: env.TELEGRAM_BOT_TOKEN,
+        chatId: metadata.chatId,
+        fetcher: dependencies.telegramFetcher
+      });
+      return jsonResponse({ accepted: true, handled: "status" }, 202);
+    }
+
     const assignmentInstruction = parseAssignmentInstruction(metadata.text);
 
     if (assignmentInstruction !== null) {
@@ -133,7 +199,14 @@ export async function handleTelegramWebhook(
       const repositoryCommand = parseRepositoryCommand(command.argument);
 
       if (repositoryCommand === null) {
-        return jsonResponse({ accepted: true, handled: "repository_command_invalid" }, 202);
+        await sendRepositoryOwners({
+          database: env.DB,
+          maintainerId: maintainer.id,
+          token: env.TELEGRAM_BOT_TOKEN,
+          chatId: metadata.chatId,
+          fetcher: dependencies.telegramFetcher
+        });
+        return jsonResponse({ accepted: true, handled: "repository_menu_shown" }, 202);
       }
 
       return handleRepositoryCommand({
@@ -161,6 +234,42 @@ export async function handleTelegramWebhook(
 
     if (aiResult !== null) {
       return jsonResponse({ accepted: true, handled: aiResult }, 202);
+    }
+
+    if (command === null && metadata.text !== null) {
+      const inputSession = await getTelegramInputSession(env.DB, maintainer.id);
+
+      if (inputSession !== null) {
+        const repository = await findRepositoryByFullName(
+          env.DB,
+          maintainer.id,
+          inputSession.repositoryFullName
+        );
+
+        if (repository !== null && repository.active === 1) {
+          const updated = await updateRepositoryConfig(
+            env.DB,
+            maintainer.id,
+            repository.github_repository_id,
+            {
+              mergePermission: repository.merge_permission === 1,
+              mergeMethod: repository.merge_method,
+              reviewStrictness: repository.review_strictness ?? "standard",
+              customGuidance: metadata.text.trim()
+            }
+          );
+          await clearTelegramInputSession(env.DB, maintainer.id);
+          await sendTelegramMessage({
+            token: env.TELEGRAM_BOT_TOKEN,
+            chatId: metadata.chatId,
+            text: `Guidance saved - ${updated?.full_name ?? inputSession.repositoryFullName}`,
+            fetcher: dependencies.telegramFetcher
+          });
+          return jsonResponse({ accepted: true, handled: "repository_guidance_saved" }, 202);
+        }
+
+        await clearTelegramInputSession(env.DB, maintainer.id);
+      }
     }
 
     if (command?.name === "invite") {
@@ -200,7 +309,16 @@ export async function handleTelegramWebhook(
       return jsonResponse({ accepted: true, handled: "connect_created" }, 202);
     }
 
-    return jsonResponse({ accepted: true, handled: command?.name ?? "message" }, 202);
+    if (command !== null) {
+      await sendTelegramHelp({
+        token: env.TELEGRAM_BOT_TOKEN,
+        chatId: metadata.chatId,
+        fetcher: dependencies.telegramFetcher
+      });
+      return jsonResponse({ accepted: true, handled: "command_guide_shown" }, 202);
+    }
+
+    return jsonResponse({ accepted: true, handled: "message" }, 202);
   } catch (error) {
     console.error(
       JSON.stringify({
@@ -533,6 +651,8 @@ function parseJson(body: ArrayBuffer): Record<string, unknown> | null {
 }
 
 function getUpdateMetadata(update: Record<string, unknown>): {
+  callbackData: string | null;
+  callbackQueryId: string | null;
   chatId: number | null;
   chatType: string | null;
   messageId: number | null;
@@ -541,18 +661,32 @@ function getUpdateMetadata(update: Record<string, unknown>): {
   text: string | null;
   updateId: number | null;
 } {
-  const message = isRecord(update.message) ? update.message : null;
-  const from = isRecord(message?.from) ? message.from : null;
+  const callbackQuery = isRecord(update.callback_query) ? update.callback_query : null;
+  const callbackMessage = isRecord(callbackQuery?.message) ? callbackQuery.message : null;
+  const message = callbackMessage ?? (isRecord(update.message) ? update.message : null);
+  const from = isRecord(callbackQuery?.from)
+    ? callbackQuery.from
+    : isRecord(message?.from)
+      ? message.from
+      : null;
   const chat = isRecord(message?.chat) ? message.chat : null;
 
   return {
+    callbackData: typeof callbackQuery?.data === "string" ? callbackQuery.data : null,
+    callbackQueryId: typeof callbackQuery?.id === "string" ? callbackQuery.id : null,
     chatId: typeof chat?.id === "number" && Number.isSafeInteger(chat.id) ? chat.id : null,
     chatType: typeof chat?.type === "string" ? chat.type : null,
     messageId:
       typeof message?.message_id === "number" && Number.isSafeInteger(message.message_id)
         ? message.message_id
         : null,
-    messageType: message === null ? null : typeof message.text === "string" ? "text" : "message",
+    messageType: callbackQuery !== null
+      ? "callback_query"
+      : message === null
+        ? null
+        : typeof message.text === "string"
+          ? "text"
+          : "message",
     senderId: typeof from?.id === "number" && Number.isSafeInteger(from.id) ? from.id : null,
     text: typeof message?.text === "string" ? message.text : null,
     updateId:

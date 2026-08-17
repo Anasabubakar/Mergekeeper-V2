@@ -6,6 +6,7 @@ import {
   findActiveAiProviderSetup,
   getAiProviderStatus
 } from "../db/ai-provider.ts";
+import { clearTelegramInputSession } from "../db/telegram-input.ts";
 import { deleteTelegramMessage, sendTelegramMessage } from "./bot-api.ts";
 
 export const AGENTROUTER_REFERRAL_URL = "https://agentrouter.org/register?aff=LSWT";
@@ -181,6 +182,7 @@ async function startAiSetup(
   provider: { baseUrl: string; model: string },
   fetcher?: typeof fetch
 ): Promise<"ai_setup_started"> {
+  await clearTelegramInputSession(env.DB, input.maintainerId);
   const setup = await createAiProviderSetup(env.DB, input.maintainerId, provider, input.now);
 
   await sendTelegramMessage({

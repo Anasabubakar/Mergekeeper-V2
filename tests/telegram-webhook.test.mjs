@@ -20,11 +20,129 @@ const env = {
 test("accepts a signed D1-authorized maintainer update", async () => {
   const response = await handleTelegramWebhook(
     createRequest(createUpdate(6276900263, "/status")),
-    { ...env, DB: createDatabase({ firstResults: [rootMaintainer] }) }
+    { ...env, DB: createDatabase({ firstResults: [rootMaintainer] }) },
+    { telegramFetcher: createTelegramFetcher([]) }
   );
 
   assert.equal(response.status, 202);
   assert.deepEqual(await response.json(), { accepted: true, handled: "status" });
+});
+
+test("shows the repository guide when /repo is incomplete", async () => {
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "/repo")),
+    { ...env, DB: createDatabase({ firstResults: [rootMaintainer], allResults: [result({ results: [repositoryRow()] })] }) },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { accepted: true, handled: "repository_menu_shown" });
+  assert.equal(messages[0].method, "sendMessage");
+  assert.deepEqual(messages[0].reply_markup.inline_keyboard, [[{
+    text: "example-org",
+    callback_data: "mk:o:example-org:0"
+  }]]);
+});
+
+test("shows a command guide for /start", async () => {
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "/start")),
+    { ...env, DB: createDatabase({ firstResults: [rootMaintainer] }) },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { accepted: true, handled: "start" });
+  assert.match(messages[0].text, /MergeKeeper commands/);
+  assert.match(messages[0].text, /\/repo - Repository settings/);
+});
+
+test("handles an authorized repository callback and edits its settings", async () => {
+  const repository = repositoryRow();
+  const updated = { ...repository, merge_permission: 1 };
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(createCallbackUpdate(6276900263, "mk:r:19:merge")),
+    { ...env, DB: createDatabase({ firstResults: [rootMaintainer, updated], allResults: [result({ results: [repository] })] }) },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { accepted: true, handled: "repository_settings_updated" });
+  assert.equal(messages[0].method, "answerCallbackQuery");
+  assert.equal(messages[1].method, "editMessageText");
+  assert.match(messages[1].text, /Merge: on/);
+});
+
+test("starts and cancels a persistent guidance input from repository controls", async () => {
+  const repository = repositoryRow();
+  const session = {
+    maintainer_id: 1,
+    repo_id: 19,
+    input_kind: "repository_guidance",
+    full_name: repository.full_name
+  };
+  const messages = [];
+  const database = createDatabase({
+    firstResults: [rootMaintainer, session],
+    allResults: [result({ results: [repository] })]
+  });
+  const response = await handleTelegramWebhook(
+    createRequest(createCallbackUpdate(6276900263, "mk:r:19:guidance_set")),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.deepEqual(await response.json(), {
+    accepted: true,
+    handled: "repository_guidance_requested"
+  });
+  const sessionInsert = database.statements.find((statement) =>
+    statement.sql.includes("INSERT INTO telegram_input_sessions")
+  );
+  assert.deepEqual(sessionInsert.bindings, [1, 19, 1]);
+  assert.match(messages[1].text, /Send the guidance/);
+  assert.equal(
+    messages[1].reply_markup.inline_keyboard[0][0].callback_data,
+    "mk:r:19:guidance_cancel"
+  );
+});
+
+test("saves the next plain text message as repository guidance", async () => {
+  const repository = repositoryRow();
+  const updated = { ...repository, custom_guidance: "Require regression tests." };
+  const database = createDatabase({
+    firstResults: [
+      rootMaintainer,
+      null,
+      {
+        maintainer_id: 1,
+        repo_id: 19,
+        input_kind: "repository_guidance",
+        full_name: repository.full_name
+      },
+      repository,
+      updated
+    ]
+  });
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "Require regression tests.")),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.deepEqual(await response.json(), {
+    accepted: true,
+    handled: "repository_guidance_saved"
+  });
+  const update = database.statements.find((statement) =>
+    statement.sql.includes("UPDATE repos") && statement.sql.includes("custom_guidance")
+  );
+  assert.equal(update.bindings[3], "Require regression tests.");
+  assert.match(messages[0].text, /Guidance saved/);
 });
 
 test("rejects Telegram requests without the configured secret", async () => {
@@ -470,7 +588,10 @@ test("starts the recommended AgentRouter setup session", async () => {
 
   assert.equal(response.status, 202);
   assert.deepEqual(await response.json(), { accepted: true, handled: "ai_setup_started" });
-  assert.deepEqual(database.statements[1].bindings, [
+  const setupInsert = database.statements.find((statement) =>
+    statement.sql.includes("INSERT INTO ai_provider_setup_sessions")
+  );
+  assert.deepEqual(setupInsert.bindings, [
     1,
     "https://agentrouter.org/v1",
     "gpt-5.6-sol",
@@ -561,6 +682,22 @@ function createUpdate(
   });
 }
 
+function createCallbackUpdate(senderId, data, { chatId = senderId, messageId = 42 } = {}) {
+  return JSON.stringify({
+    update_id: 9002,
+    callback_query: {
+      id: "callback-9002",
+      from: { id: senderId, is_bot: false, first_name: "Maintainer" },
+      data,
+      message: {
+        message_id: messageId,
+        chat: { id: chatId, type: "private" },
+        text: "Repository settings"
+      }
+    }
+  });
+}
+
 function createRequest(body, overrides = {}) {
   return new Request("https://example.com/webhooks/telegram", {
     method: "POST",
@@ -579,7 +716,9 @@ function createTelegramFetcher(messages) {
     messages.push({ method, ...JSON.parse(init.body) });
     return Response.json({
       ok: true,
-      result: method === "deleteMessage" ? true : { message_id: messages.length }
+      result: method === "deleteMessage" || method === "answerCallbackQuery"
+        ? true
+        : { message_id: messages.length }
     });
   };
 }
