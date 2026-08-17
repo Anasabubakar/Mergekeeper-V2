@@ -134,12 +134,7 @@ test("validates one linked issue, persists assignment state, and sends the new-P
       telegram_user_id: 812345678,
       github_installation_id: 222333444
     },
-    {
-      id: 19,
-      merge_method: "squash",
-      review_strictness: "strict",
-      custom_guidance: "Require tests."
-    },
+    repositoryRow(),
     { assignee_handle: "@OctoCat", assignee_github_id: 12345 },
     null,
     { id: 23 },
@@ -150,7 +145,7 @@ test("validates one linked issue, persists assignment state, and sends the new-P
       ai_api_key_nonce: encryptedProviderKey.nonce,
       ai_api_key_version: encryptedProviderKey.version
     },
-    { id: 23 }
+    reviewedPullRequestEvent()
   ]);
   const kv = createKv();
   let telegramRequest;
@@ -190,6 +185,14 @@ test("validates one linked issue, persists assignment state, and sends the new-P
             state: "open",
             html_url: "https://github.com/example-org/example-repo/issues/42"
           });
+        }
+
+        if (request.url.includes("/check-runs")) {
+          return Response.json({ total_count: 0, check_runs: [] });
+        }
+
+        if (request.url.includes("/status?")) {
+          return Response.json({ state: "pending", total_count: 0, statuses: [] });
         }
 
         return new Response("diff --git a/src/state.ts b/src/state.ts\n+await saveReview();");
@@ -240,6 +243,127 @@ test("validates one linked issue, persists assignment state, and sends the new-P
   assert.equal(prInsert.bindings[12], "assigned_match");
   assert.equal(prInsert.bindings[13], "abc123");
   assert.equal(kv.values.get("github:delivery:delivery-123"), "completed");
+});
+
+test("merges a reviewed PR when a check-run webhook confirms passing CI", async () => {
+  const database = createDatabase([
+    {
+      maintainer_id: 7,
+      telegram_user_id: 812345678,
+      github_installation_id: 222333444
+    },
+    repositoryRow({ mergePermission: 1 }),
+    reviewedPullRequestEvent()
+  ]);
+  const kv = createKv();
+  const githubRequests = [];
+  const telegramRequests = [];
+  let background;
+  const ciPayload = JSON.stringify({
+    action: "completed",
+    installation: { id: 222333444 },
+    repository: {
+      id: 987654,
+      full_name: "example-org/example-repo",
+      name: "example-repo",
+      owner: { login: "example-org" }
+    },
+    check_run: { head_sha: "abc123" }
+  });
+
+  const response = await handleGitHubWebhook(
+    createRequest(ciPayload, {
+      "x-github-delivery": "ci-delivery-456",
+      "x-github-event": "check_run"
+    }),
+    {
+      DB: database,
+      GITHUB_APP_ID: "4355710",
+      GITHUB_APP_PRIVATE_KEY: privateKey,
+      GITHUB_WEBHOOK_SECRET: secret,
+      KV: kv,
+      TELEGRAM_BOT_TOKEN: "1234567890:telegram-test-token"
+    },
+    {
+      githubFetcher: async (input, init) => {
+        const request = new Request(input, init);
+        githubRequests.push(request);
+
+        if (request.url.endsWith("/access_tokens")) {
+          return Response.json(
+            {
+              token: "ghs_example-installation-token",
+              expires_at: "2026-08-16T13:00:00Z"
+            },
+            { status: 201 }
+          );
+        }
+
+        if (request.url.includes("/check-runs")) {
+          return Response.json({
+            total_count: 1,
+            check_runs: [{ status: "completed", conclusion: "success" }]
+          });
+        }
+
+        if (request.url.includes("/status?")) {
+          return Response.json({ state: "pending", total_count: 0, statuses: [] });
+        }
+
+        if (request.url.endsWith("/pulls/73")) {
+          return Response.json({
+            state: "open",
+            draft: false,
+            head: { sha: "abc123" },
+            mergeable: true
+          });
+        }
+
+        if (request.url.endsWith("/reviews")) {
+          return Response.json({
+            id: 992,
+            state: "APPROVED",
+            html_url: "https://github.com/example-org/example-repo/pull/73#pullrequestreview-992"
+          });
+        }
+
+        if (request.url.endsWith("/merge")) {
+          return Response.json({
+            merged: true,
+            message: "Pull Request successfully merged",
+            sha: "merge456"
+          });
+        }
+
+        if (request.url.endsWith("/issues/73/comments")) {
+          return Response.json({
+            id: 993,
+            html_url: "https://github.com/example-org/example-repo/pull/73#issuecomment-993"
+          });
+        }
+
+        throw new Error("Unexpected GitHub request: " + request.url);
+      },
+      telegramFetcher: async (input, init) => {
+        telegramRequests.push(new Request(input, init));
+        return Response.json({ ok: true, result: { message_id: 91 } });
+      },
+      waitUntil: (promise) => {
+        background = promise;
+      }
+    }
+  );
+
+  assert.equal(response.status, 202);
+  await background;
+  assert.equal(githubRequests.some((request) => request.url.endsWith("/merge")), true);
+  assert.equal(telegramRequests.length, 1);
+  assert.match((await telegramRequests[0].json()).text, /CI: ✅ passing/);
+  const completion = database.statements.find((statement) =>
+    statement.sql.includes("AND status = 'decision_in_progress'")
+  );
+  assert.deepEqual(completion.bindings, ["merged", 7, 19, 777888]);
+  assert.equal(kv.values.get("github:delivery:ci-delivery-456"), "completed");
 });
 
 test("warns on GitHub and Telegram when the review finds the PR out of scope", async () => {
@@ -634,6 +758,49 @@ function reviewDatabaseResults(encryptedProviderKey) {
     },
     { id: 23 }
   ];
+}
+
+function repositoryRow({ mergePermission = 0 } = {}) {
+  return {
+    id: 19,
+    maintainer_id: 7,
+    github_repository_id: 987654,
+    github_installation_id: 222333444,
+    owner: "example-org",
+    name: "example-repo",
+    full_name: "example-org/example-repo",
+    merge_permission: mergePermission,
+    merge_method: "squash",
+    review_strictness: "strict",
+    custom_guidance: "Require tests.",
+    connected_mcp_json: "[]",
+    active: 1,
+    created_at: "2026-08-16 12:00:00",
+    updated_at: "2026-08-16 12:00:00"
+  };
+}
+
+function reviewedPullRequestEvent() {
+  return {
+    id: 23,
+    maintainer_id: 7,
+    repo_id: 19,
+    github_pull_request_id: 777888,
+    pr_number: 73,
+    linked_issue_id: 998877,
+    linked_issue_number: 42,
+    opener_handle: "octocat",
+    opener_github_id: 12345,
+    status: "awaiting_ci",
+    ci_status: "pending",
+    scope_check_result: "in_scope",
+    review_summary: "The change matches the issue and repository guidance.",
+    assignment_status: "assigned_match",
+    last_reviewed_head_sha: "abc123",
+    last_delivery_id: "delivery-123",
+    created_at: "2026-08-16 12:00:00",
+    updated_at: "2026-08-16 12:00:00"
+  };
 }
 
 function createDatabase(firstResults, allResults = []) {

@@ -95,13 +95,27 @@ export async function evaluateMergeDecision({
     return ciOutcome(ciState);
   }
 
-  const current = await getGitHubPullRequestState({
-    owner: repository.owner,
-    repository: repository.name,
-    pullRequestNumber: pullRequest.pr_number,
-    token: installationToken,
-    fetcher: githubFetcher
-  });
+  let current;
+
+  try {
+    current = await getGitHubPullRequestState({
+      owner: repository.owner,
+      repository: repository.name,
+      pullRequestNumber: pullRequest.pr_number,
+      token: installationToken,
+      fetcher: githubFetcher
+    });
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        log: "github_pull_request_state_failed",
+        repository: repository.full_name,
+        pullRequestNumber: pullRequest.pr_number,
+        message: error instanceof Error ? error.message : "unknown_error"
+      })
+    );
+    return "decision_failed";
+  }
 
   if (current.state !== "open") {
     return "not_open";

@@ -3,9 +3,12 @@ import { findActiveInstallationOwner } from "../db/onboarding.ts";
 import {
   findIssueAssignment,
   findPullRequestEvent,
+  findPullRequestEventByHeadSha,
+  findRepositoryByGitHubId,
   listAgentMemory,
   upsertPullRequestEvent,
-  upsertRepository
+  upsertRepository,
+  type PullRequestEventRow
 } from "../db/operations.ts";
 import { loadAiProviderConfig } from "../db/ai-provider.ts";
 import { determineAssignmentStatus } from "../review/assignment-status.ts";
@@ -13,6 +16,7 @@ import {
   reviewPullRequest,
   type PullRequestReviewResult
 } from "../review/llm-review.ts";
+import { evaluateMergeDecision } from "../review/merge-decision.ts";
 import { sendTelegramMessage } from "../telegram/bot-api.ts";
 import { createGitHubInstallationToken } from "./app-auth.ts";
 import { getGitHubIssue } from "./issue-client.ts";
@@ -52,6 +56,8 @@ const REVIEWABLE_PULL_REQUEST_ACTIONS = [
   "reopened",
   "synchronize"
 ] as const;
+
+const CI_EVENTS = ["check_run", "check_suite", "status", "workflow_job", "workflow_run"] as const;
 
 type GitHubWebhookEnv = Pick<Env, "GITHUB_WEBHOOK_SECRET"> &
   Partial<
@@ -155,7 +161,125 @@ export async function handleGitHubWebhook(
     }
   }
 
+  if (handled && isCiEvent(event)) {
+    const processing = handleCiEvent(
+      event,
+      payload,
+      env,
+      delivery,
+      dependencies.githubFetcher,
+      dependencies.telegramFetcher
+    ).catch((error: unknown) => {
+      console.error(
+        JSON.stringify({
+          log: "github_ci_event_processing_failed",
+          delivery,
+          event,
+          message: error instanceof Error ? error.message : "unknown_error"
+        })
+      );
+    });
+
+    if (dependencies.waitUntil === undefined) {
+      await processing;
+    } else {
+      dependencies.waitUntil(processing);
+    }
+  }
+
   return jsonResponse({ accepted: true, delivery, event, handled }, 202);
+}
+
+async function handleCiEvent(
+  event: (typeof CI_EVENTS)[number],
+  payload: Record<string, unknown>,
+  env: GitHubWebhookEnv,
+  delivery: string,
+  githubFetcher?: typeof fetch,
+  telegramFetcher?: typeof fetch
+): Promise<void> {
+  if (
+    env.DB === undefined ||
+    env.GITHUB_APP_ID === undefined ||
+    env.GITHUB_APP_PRIVATE_KEY === undefined ||
+    env.TELEGRAM_BOT_TOKEN === undefined
+  ) {
+    return;
+  }
+
+  const repository = isRecord(payload.repository) ? payload.repository : null;
+  const installation = isRecord(payload.installation) ? payload.installation : null;
+  const repositoryId = numberValue(repository?.id);
+  const installationId = numberValue(installation?.id);
+  const headSha = getCiHeadSha(event, payload);
+
+  if (repositoryId === null || installationId === null || headSha === null) {
+    return;
+  }
+
+  const installationOwner = await findActiveInstallationOwner(env.DB, installationId);
+
+  if (installationOwner === null) {
+    return;
+  }
+
+  const repositoryRow = await findRepositoryByGitHubId(
+    env.DB,
+    installationOwner.maintainerId,
+    repositoryId
+  );
+
+  if (repositoryRow === null) {
+    return;
+  }
+
+  const pullRequest = await findPullRequestEventByHeadSha(
+    env.DB,
+    installationOwner.maintainerId,
+    repositoryRow.id,
+    headSha
+  );
+
+  if (pullRequest === null || pullRequest.status !== "awaiting_ci") {
+    return;
+  }
+
+  const deliveryKey = "github:delivery:" + delivery;
+  if (env.KV !== undefined && (await env.KV.get(deliveryKey)) !== null) {
+    return;
+  }
+
+  if (env.KV !== undefined) {
+    await env.KV.put(deliveryKey, "processing", { expirationTtl: 7 * 24 * 60 * 60 });
+  }
+
+  try {
+    const installationToken = await createGitHubInstallationToken({
+      appId: env.GITHUB_APP_ID,
+      installationId,
+      privateKey: env.GITHUB_APP_PRIVATE_KEY,
+      fetcher: githubFetcher
+    });
+    await evaluateMergeDecision({
+      database: env.DB,
+      maintainerId: installationOwner.maintainerId,
+      repository: repositoryRow,
+      pullRequest,
+      deliveryId: delivery,
+      installationToken: installationToken.token,
+      telegramUserId: installationOwner.telegramUserId,
+      telegramToken: env.TELEGRAM_BOT_TOKEN,
+      githubFetcher,
+      telegramFetcher
+    });
+    await completeDelivery(env.KV, deliveryKey);
+  } catch (error) {
+    if (env.KV !== undefined) {
+      await env.KV.delete(deliveryKey);
+    }
+
+    throw error;
+  }
 }
 
 async function handlePullRequestEvent(
@@ -339,6 +463,21 @@ async function handlePullRequestEvent(
       existingEvent?.last_reviewed_head_sha === headSha &&
       isTerminalReviewStatus(existingEvent.status)
     ) {
+      if (existingEvent.status === "awaiting_ci") {
+        await evaluateMergeDecision({
+          database: env.DB,
+          maintainerId: installationOwner.maintainerId,
+          repository: repositoryRow,
+          pullRequest: existingEvent,
+          deliveryId: delivery,
+          installationToken: installationToken.token,
+          telegramUserId: installationOwner.telegramUserId,
+          telegramToken: env.TELEGRAM_BOT_TOKEN,
+          githubFetcher,
+          telegramFetcher
+        });
+      }
+
       await completeDelivery(env.KV, deliveryKey);
       return;
     }
@@ -486,7 +625,7 @@ async function handlePullRequestEvent(
         fetcher: aiFetcher
       });
 
-      await applyReviewResult({
+      const reviewedEvent = await applyReviewResult({
         database: env.DB,
         maintainerId: installationOwner.maintainerId,
         repositoryId: repositoryRow.id,
@@ -509,6 +648,21 @@ async function handlePullRequestEvent(
         githubFetcher,
         telegramFetcher
       });
+
+      if (reviewedEvent.status === "awaiting_ci") {
+        await evaluateMergeDecision({
+          database: env.DB,
+          maintainerId: installationOwner.maintainerId,
+          repository: repositoryRow,
+          pullRequest: reviewedEvent,
+          deliveryId: delivery,
+          installationToken: installationToken.token,
+          telegramUserId: installationOwner.telegramUserId,
+          telegramToken: env.TELEGRAM_BOT_TOKEN,
+          githubFetcher,
+          telegramFetcher
+        });
+      }
     } catch (error) {
       console.error(
         JSON.stringify({
@@ -599,7 +753,7 @@ async function applyReviewResult({
   telegramToken: string;
   githubFetcher?: typeof fetch;
   telegramFetcher?: typeof fetch;
-}): Promise<void> {
+}): Promise<PullRequestEventRow> {
   const commonState = {
     pullRequestId,
     prNumber: pullRequestNumber,
@@ -614,7 +768,7 @@ async function applyReviewResult({
   };
 
   if (review.scope === "out_of_scope") {
-    await upsertPullRequestEvent(database, maintainerId, repositoryId, {
+    const event = await upsertPullRequestEvent(database, maintainerId, repositoryId, {
       ...commonState,
       status: "out_of_scope",
       scopeCheckResult: "out_of_scope"
@@ -650,11 +804,11 @@ async function applyReviewResult({
       logReviewActionFailure(repository, pullRequestNumber, "out_of_scope_notification", error);
     }
 
-    return;
+    return event;
   }
 
   if (review.verdict === "needs_changes") {
-    await upsertPullRequestEvent(database, maintainerId, repositoryId, {
+    const event = await upsertPullRequestEvent(database, maintainerId, repositoryId, {
       ...commonState,
       status: "needs_changes",
       scopeCheckResult: "in_scope"
@@ -675,10 +829,10 @@ async function applyReviewResult({
       logReviewActionFailure(repository, pullRequestNumber, "request_changes", error);
     }
 
-    return;
+    return event;
   }
 
-  await upsertPullRequestEvent(database, maintainerId, repositoryId, {
+  return upsertPullRequestEvent(database, maintainerId, repositoryId, {
     ...commonState,
     status: "awaiting_ci",
     scopeCheckResult: "in_scope"
@@ -807,6 +961,22 @@ function getWebhookMetadata(payload: Record<string, unknown>): Record<string, st
 
 function isSupportedEvent(event: string): boolean {
   return (SUPPORTED_EVENTS as readonly string[]).includes(event);
+}
+
+function isCiEvent(value: string): value is (typeof CI_EVENTS)[number] {
+  return (CI_EVENTS as readonly string[]).includes(value);
+}
+
+function getCiHeadSha(
+  event: (typeof CI_EVENTS)[number],
+  payload: Record<string, unknown>
+): string | null {
+  if (event === "status") {
+    return stringValue(payload.sha);
+  }
+
+  const eventPayload = isRecord(payload[event]) ? payload[event] : null;
+  return stringValue(eventPayload?.head_sha);
 }
 
 function isReviewablePullRequestAction(
