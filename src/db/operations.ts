@@ -433,6 +433,131 @@ export async function findPullRequestEvent(
     .first<PullRequestEventRow>();
 }
 
+export async function findPullRequestEventByHeadSha(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  headSha: string
+): Promise<PullRequestEventRow | null> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertNonEmpty(headSha, "Pull request head SHA");
+
+  return database
+    .prepare(
+      `SELECT id, maintainer_id, repo_id, github_pull_request_id, pr_number,
+              linked_issue_id, linked_issue_number, opener_handle, opener_github_id,
+              status, ci_status, scope_check_result, review_summary,
+              assignment_status, last_reviewed_head_sha, last_delivery_id,
+              created_at, updated_at
+       FROM pr_events
+       WHERE maintainer_id = ?
+         AND repo_id = ?
+         AND last_reviewed_head_sha = ?
+       ORDER BY updated_at DESC, id DESC
+       LIMIT 1`
+    )
+    .bind(maintainerId, repoId, headSha)
+    .first<PullRequestEventRow>();
+}
+
+export async function updatePullRequestCiStatus(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  pullRequestId: number,
+  headSha: string,
+  ciStatus: string,
+  deliveryId: string
+): Promise<boolean> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertPositiveSafeInteger(pullRequestId, "GitHub pull request ID");
+  assertNonEmpty(headSha, "Pull request head SHA");
+  assertNonEmpty(ciStatus, "CI status");
+  assertNonEmpty(deliveryId, "GitHub delivery ID");
+
+  const result = await database
+    .prepare(
+      `UPDATE pr_events
+       SET ci_status = ?,
+           last_delivery_id = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE maintainer_id = ?
+         AND repo_id = ?
+         AND github_pull_request_id = ?
+         AND status = 'awaiting_ci'
+         AND scope_check_result = 'in_scope'
+         AND last_reviewed_head_sha = ?`
+    )
+    .bind(ciStatus, deliveryId, maintainerId, repoId, pullRequestId, headSha)
+    .run();
+
+  return result.meta.changes === 1;
+}
+
+export async function claimPullRequestDecision(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  pullRequestId: number,
+  headSha: string,
+  deliveryId: string
+): Promise<boolean> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertPositiveSafeInteger(pullRequestId, "GitHub pull request ID");
+  assertNonEmpty(headSha, "Pull request head SHA");
+  assertNonEmpty(deliveryId, "GitHub delivery ID");
+
+  const result = await database
+    .prepare(
+      `UPDATE pr_events
+       SET status = 'decision_in_progress',
+           ci_status = 'passing',
+           last_delivery_id = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE maintainer_id = ?
+         AND repo_id = ?
+         AND github_pull_request_id = ?
+         AND status = 'awaiting_ci'
+         AND scope_check_result = 'in_scope'
+         AND last_reviewed_head_sha = ?`
+    )
+    .bind(deliveryId, maintainerId, repoId, pullRequestId, headSha)
+    .run();
+
+  return result.meta.changes === 1;
+}
+
+export async function completePullRequestDecision(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  pullRequestId: number,
+  status: string
+): Promise<boolean> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertPositiveSafeInteger(pullRequestId, "GitHub pull request ID");
+  assertNonEmpty(status, "Pull request decision status");
+
+  const result = await database
+    .prepare(
+      `UPDATE pr_events
+       SET status = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE maintainer_id = ?
+         AND repo_id = ?
+         AND github_pull_request_id = ?
+         AND status = 'decision_in_progress'`
+    )
+    .bind(status, maintainerId, repoId, pullRequestId)
+    .run();
+
+  return result.meta.changes === 1;
+}
+
 export async function addAgentMemory(
   database: D1Database,
   maintainerId: number,

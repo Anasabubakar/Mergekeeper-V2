@@ -3,11 +3,15 @@ import test from "node:test";
 
 import {
   addAgentMemory,
+  claimPullRequestDecision,
+  completePullRequestDecision,
   findIssueAssignment,
   findPullRequestEvent,
+  findPullRequestEventByHeadSha,
   findRepositoryByFullName,
   listAgentMemory,
   updateRepositoryConfig,
+  updatePullRequestCiStatus,
   upsertIssueAssignment,
   upsertPullRequestEvent,
   upsertRepository
@@ -187,6 +191,68 @@ test("persists and reads complete PR review state within a tenant", async () => 
   );
   assert.deepEqual(await findPullRequestEvent(database, 1, 4, 777888), event);
   assert.deepEqual(database.statements[2].bindings, [1, 4, 777888]);
+});
+
+test("finds reviewed PR state by tenant, repository, and head SHA", async () => {
+  const event = {
+    id: 15,
+    maintainer_id: 1,
+    repo_id: 4,
+    github_pull_request_id: 777888,
+    pr_number: 31,
+    linked_issue_id: 456789,
+    linked_issue_number: 42,
+    opener_handle: "contributor",
+    opener_github_id: 8765,
+    status: "awaiting_ci",
+    ci_status: "pending",
+    scope_check_result: "in_scope",
+    review_summary: "Clean",
+    assignment_status: "assigned_match",
+    last_reviewed_head_sha: "abc123",
+    last_delivery_id: "delivery-1",
+    created_at: "2026-08-16 12:00:00",
+    updated_at: "2026-08-16 12:00:00"
+  };
+  const database = createDatabase({ firstResults: [event] });
+
+  assert.deepEqual(await findPullRequestEventByHeadSha(database, 1, 4, "abc123"), event);
+  assert.deepEqual(database.statements[0].bindings, [1, 4, "abc123"]);
+});
+
+test("updates CI state and atomically claims one merge decision", async () => {
+  const database = createDatabase({
+    runResults: [
+      result({ changes: 1 }),
+      result({ changes: 1 }),
+      result({ changes: 0 }),
+      result({ changes: 1 })
+    ]
+  });
+
+  assert.equal(
+    await updatePullRequestCiStatus(database, 1, 4, 777888, "abc123", "pending", "delivery-2"),
+    true
+  );
+  assert.equal(
+    await claimPullRequestDecision(database, 1, 4, 777888, "abc123", "delivery-3"),
+    true
+  );
+  assert.equal(
+    await claimPullRequestDecision(database, 1, 4, 777888, "abc123", "delivery-4"),
+    false
+  );
+  assert.equal(await completePullRequestDecision(database, 1, 4, 777888, "merged"), true);
+  assert.deepEqual(database.statements[0].bindings, [
+    "pending",
+    "delivery-2",
+    1,
+    4,
+    777888,
+    "abc123"
+  ]);
+  assert.deepEqual(database.statements[1].bindings, ["delivery-3", 1, 4, 777888, "abc123"]);
+  assert.deepEqual(database.statements[3].bindings, ["merged", 1, 4, 777888]);
 });
 
 test("adds and lists durable repository memory", async () => {
