@@ -7,6 +7,7 @@ export interface RepositoryRow {
   name: string;
   full_name: string;
   merge_permission: number;
+  merge_method: "squash" | "merge";
   review_strictness: string | null;
   custom_guidance: string | null;
   connected_mcp_json: string;
@@ -25,6 +26,7 @@ export interface RepositoryInput {
 
 export interface RepositoryConfig {
   mergePermission: boolean;
+  mergeMethod: "squash" | "merge";
   reviewStrictness: string | null;
   customGuidance: string | null;
 }
@@ -168,7 +170,7 @@ export async function findRepositoryByGitHubId(
   return database
     .prepare(
       `SELECT id, maintainer_id, github_repository_id, github_installation_id,
-              owner, name, full_name, merge_permission, review_strictness,
+              owner, name, full_name, merge_permission, merge_method, review_strictness,
               custom_guidance, connected_mcp_json, active, created_at, updated_at
        FROM repos
        WHERE maintainer_id = ?
@@ -189,7 +191,7 @@ export async function findRepositoryByFullName(
   return database
     .prepare(
       `SELECT id, maintainer_id, github_repository_id, github_installation_id,
-              owner, name, full_name, merge_permission, review_strictness,
+              owner, name, full_name, merge_permission, merge_method, review_strictness,
               custom_guidance, connected_mcp_json, active, created_at, updated_at
        FROM repos
        WHERE maintainer_id = ?
@@ -207,6 +209,7 @@ export async function updateRepositoryConfig(
 ): Promise<RepositoryRow | null> {
   assertPositiveSafeInteger(maintainerId, "Maintainer ID");
   assertPositiveSafeInteger(repositoryId, "GitHub repository ID");
+  assertMergeMethod(config.mergeMethod);
   assertOptionalString(config.reviewStrictness, "Review strictness");
   assertOptionalString(config.customGuidance, "Custom guidance");
 
@@ -214,6 +217,7 @@ export async function updateRepositoryConfig(
     .prepare(
       `UPDATE repos
        SET merge_permission = ?,
+           merge_method = ?,
            review_strictness = ?,
            custom_guidance = ?,
            updated_at = CURRENT_TIMESTAMP
@@ -222,6 +226,7 @@ export async function updateRepositoryConfig(
     )
     .bind(
       config.mergePermission ? 1 : 0,
+      config.mergeMethod,
       config.reviewStrictness ?? null,
       config.customGuidance ?? null,
       maintainerId,
@@ -542,5 +547,11 @@ function assertNonEmpty(value: string, label: string): void {
 function assertOptionalString(value: string | null | undefined, label: string): void {
   if (value !== null && value !== undefined && value.length === 0) {
     throw new TypeError(`${label} must not be empty`);
+  }
+}
+
+function assertMergeMethod(value: string): asserts value is "squash" | "merge" {
+  if (value !== "squash" && value !== "merge") {
+    throw new TypeError("Merge method must be squash or merge");
   }
 }

@@ -22,6 +22,7 @@ const repository = {
   name: "Mergekeeper-V2",
   full_name: "K1NGD4VID/Mergekeeper-V2",
   merge_permission: 0,
+  merge_method: "squash",
   review_strictness: null,
   custom_guidance: null,
   connected_mcp_json: "[]",
@@ -54,10 +55,11 @@ test("upserts repository metadata without overwriting maintainer config", async 
   assert.deepEqual(database.statements[1].bindings, [1, 987654]);
 });
 
-test("updates repository review settings within a maintainer scope", async () => {
+test("updates repository review and merge settings within a maintainer scope", async () => {
   const configured = {
     ...repository,
     merge_permission: 1,
+    merge_method: "merge",
     review_strictness: "strict",
     custom_guidance: "Require regression tests"
   };
@@ -65,6 +67,7 @@ test("updates repository review settings within a maintainer scope", async () =>
 
   const result = await updateRepositoryConfig(database, 1, 987654, {
     mergePermission: true,
+    mergeMethod: "merge",
     reviewStrictness: "strict",
     customGuidance: "Require regression tests"
   });
@@ -72,11 +75,27 @@ test("updates repository review settings within a maintainer scope", async () =>
   assert.deepEqual(result, configured);
   assert.deepEqual(database.statements[0].bindings, [
     1,
+    "merge",
     "strict",
     "Require regression tests",
     1,
     987654
   ]);
+});
+
+test("rejects unsupported repository merge methods", async () => {
+  const database = createDatabase();
+
+  await assert.rejects(
+    updateRepositoryConfig(database, 1, 987654, {
+      mergePermission: true,
+      mergeMethod: "rebase",
+      reviewStrictness: null,
+      customGuidance: null
+    }),
+    /squash or merge/
+  );
+  assert.equal(database.statements.length, 0);
 });
 
 test("uses tenant scope when finding a repository by full name", async () => {

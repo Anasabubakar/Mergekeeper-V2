@@ -134,7 +134,12 @@ test("validates one linked issue, persists assignment state, and sends the new-P
       telegram_user_id: 812345678,
       github_installation_id: 222333444
     },
-    { id: 19, review_strictness: "strict", custom_guidance: "Require tests." },
+    {
+      id: 19,
+      merge_method: "squash",
+      review_strictness: "strict",
+      custom_guidance: "Require tests."
+    },
     { assignee_handle: "@OctoCat", assignee_github_id: 12345 },
     null,
     { id: 23 },
@@ -611,7 +616,12 @@ function reviewDatabaseResults(encryptedProviderKey) {
       telegram_user_id: 812345678,
       github_installation_id: 222333444
     },
-    { id: 19, review_strictness: "strict", custom_guidance: "Require tests." },
+    {
+      id: 19,
+      merge_method: "squash",
+      review_strictness: "strict",
+      custom_guidance: "Require tests."
+    },
     { assignee_handle: "@OctoCat", assignee_github_id: 12345 },
     null,
     { id: 23 },
