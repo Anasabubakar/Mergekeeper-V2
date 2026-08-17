@@ -1,10 +1,15 @@
 import {
+  synchronizeInstallationRepositories,
+  type InstallationRepositoryInput
+} from "../db/operations.ts";
+import {
   completeGitHubConnection,
   findActiveGitHubConnectionState,
   findMaintainerById
 } from "../db/onboarding.ts";
 import { sendTelegramMessage } from "../telegram/bot-api.ts";
-import { getGitHubInstallation } from "./app-auth.ts";
+import { createGitHubInstallationToken, getGitHubInstallation } from "./app-auth.ts";
+import { listGitHubInstallationRepositories } from "./repository-client.ts";
 
 const JSON_HEADERS = {
   "cache-control": "no-store",
@@ -100,11 +105,35 @@ export async function handleGitHubSetup(
       return textResponse("GitHub connected, but MergeKeeper could not find the Telegram account.", 500);
     }
 
+    const installationToken = await createGitHubInstallationToken({
+      appId: env.GITHUB_APP_ID,
+      installationId,
+      privateKey: env.GITHUB_APP_PRIVATE_KEY,
+      fetcher: dependencies.githubFetcher,
+      now: dependencies.now
+    });
+    const repositories = await listGitHubInstallationRepositories({
+      installationToken: installationToken.token,
+      fetcher: dependencies.githubFetcher
+    });
+    await synchronizeInstallationRepositories(
+      env.DB,
+      connection.maintainerId,
+      installationId,
+      repositories.map((repository): InstallationRepositoryInput => ({
+        repositoryId: repository.id,
+        installationId,
+        owner: repository.owner,
+        name: repository.name,
+        fullName: repository.fullName
+      }))
+    );
+
     try {
       await sendTelegramMessage({
         token: env.TELEGRAM_BOT_TOKEN,
         chatId: maintainer.telegram_user_id,
-        text: `GitHub connected\nInstallation: ${installationId}\nReturn to @${env.TELEGRAM_BOT_USERNAME}.`,
+        text: `GitHub connected\nRepositories: ${repositories.length}\nReturn to @${env.TELEGRAM_BOT_USERNAME}.`,
         fetcher: dependencies.telegramFetcher
       });
     } catch (error) {

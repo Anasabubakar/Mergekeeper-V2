@@ -71,10 +71,11 @@ test("consumes a setup state, records the installation, and notifies Telegram", 
   assert.equal(await response.text(), "GitHub connected. Return to Telegram to continue.");
   assert.deepEqual(messages[0], {
     chat_id: 812345678,
-    text: `GitHub connected\nInstallation: ${installationId}\nReturn to @MergeKeeperBot.`
+    text: "GitHub connected\nRepositories: 1\nReturn to @MergeKeeperBot."
   });
   assert.equal(database.batches[0].length, 3);
-  assert.deepEqual(database.statements.at(-1).bindings, [7]);
+  assert.equal(database.batches[1].length, 2);
+  assert.deepEqual(database.statements.at(-2).bindings, [7, installationId]);
 });
 
 test("rejects an expired or already-consumed setup state", async () => {
@@ -149,8 +150,30 @@ function createTelegramFetcher(messages) {
 }
 
 function createGitHubFetcher() {
-  return async () =>
-    Response.json({
+  return async (input) => {
+    const url = new URL(input);
+
+    if (url.pathname.endsWith("/access_tokens")) {
+      return Response.json({
+        token: "installation-token",
+        expires_at: "2026-08-16T13:00:00.000Z"
+      });
+    }
+
+    if (url.pathname === "/installation/repositories") {
+      return Response.json({
+        repositories: [
+          {
+            id: 987654,
+            name: "example-repo",
+            full_name: "example-org/example-repo",
+            owner: { login: "example-org" }
+          }
+        ]
+      });
+    }
+
+    return Response.json({
       id: installationId,
       account: {
         id: 12345,
@@ -158,6 +181,7 @@ function createGitHubFetcher() {
         type: "Organization"
       }
     });
+  };
 }
 
 function createDatabase({ firstResults = [], batchResults = [] } = {}) {

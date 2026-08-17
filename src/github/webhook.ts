@@ -1,13 +1,16 @@
 import { verifyGitHubWebhookSignature } from "./webhook-signature.ts";
 import { findActiveInstallationOwner } from "../db/onboarding.ts";
 import {
+  deactivateInstallationRepositories,
   findIssueAssignment,
   findPullRequestEvent,
   findPullRequestEventByHeadSha,
   findRepositoryByGitHubId,
   listAgentMemory,
+  synchronizeInstallationRepositories,
   upsertPullRequestEvent,
   upsertRepository,
+  type InstallationRepositoryInput,
   type PullRequestEventRow
 } from "../db/operations.ts";
 import { loadAiProviderConfig } from "../db/ai-provider.ts";
@@ -161,6 +164,27 @@ export async function handleGitHubWebhook(
     }
   }
 
+  if (handled && (event === "installation" || event === "installation_repositories")) {
+    const processing = handleInstallationRepositoriesEvent(payload, env).catch(
+      (error: unknown) => {
+        console.error(
+          JSON.stringify({
+            log: "github_repository_inventory_failed",
+            delivery,
+            event,
+            message: error instanceof Error ? error.message : "unknown_error"
+          })
+        );
+      }
+    );
+
+    if (dependencies.waitUntil === undefined) {
+      await processing;
+    } else {
+      dependencies.waitUntil(processing);
+    }
+  }
+
   if (handled && isCiEvent(event)) {
     const processing = handleCiEvent(
       event,
@@ -188,6 +212,110 @@ export async function handleGitHubWebhook(
   }
 
   return jsonResponse({ accepted: true, delivery, event, handled }, 202);
+}
+
+async function handleInstallationRepositoriesEvent(
+  payload: Record<string, unknown>,
+  env: GitHubWebhookEnv
+): Promise<void> {
+  if (env.DB === undefined) {
+    return;
+  }
+
+  const action = stringValue(payload.action);
+  const installation = isRecord(payload.installation) ? payload.installation : null;
+  const installationId = numberValue(installation?.id);
+
+  if (installationId === null) {
+    return;
+  }
+
+  const installationOwner = await findActiveInstallationOwner(env.DB, installationId);
+
+  if (installationOwner === null) {
+    return;
+  }
+
+  if (action === "created" || action === "new_permissions_accepted") {
+    await synchronizeInstallationRepositories(
+      env.DB,
+      installationOwner.maintainerId,
+      installationId,
+      parseInstallationRepositories(payload.repositories, installationId)
+    );
+    return;
+  }
+
+  if (action === "added") {
+    const repositories = parseInstallationRepositories(payload.repositories_added, installationId);
+
+    for (const repository of repositories) {
+      await upsertRepository(env.DB, installationOwner.maintainerId, repository);
+    }
+    return;
+  }
+
+  if (action === "removed") {
+    await deactivateInstallationRepositories(
+      env.DB,
+      installationOwner.maintainerId,
+      installationId,
+      parseInstallationRepositoryIds(payload.repositories_removed)
+    );
+  }
+}
+
+function parseInstallationRepositories(
+  value: unknown,
+  installationId: number
+): InstallationRepositoryInput[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value.map((item) => {
+    const repository = isRecord(item) ? item : null;
+    const owner = isRecord(repository?.owner) ? repository.owner : null;
+    const repositoryId = numberValue(repository?.id);
+    const name = stringValue(repository?.name);
+    const fullName = stringValue(repository?.full_name);
+    const ownerLogin = stringValue(owner?.login);
+
+    if (
+      repositoryId === null ||
+      name === null ||
+      fullName === null ||
+      ownerLogin === null ||
+      fullName.toLowerCase() !== `${ownerLogin}/${name}`.toLowerCase()
+    ) {
+      throw new TypeError("GitHub installation repository payload was malformed");
+    }
+
+    return {
+      repositoryId,
+      installationId,
+      owner: ownerLogin,
+      name,
+      fullName
+    };
+  });
+}
+
+function parseInstallationRepositoryIds(value: unknown): number[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value.map((item) => {
+    const repository = isRecord(item) ? item : null;
+    const repositoryId = numberValue(repository?.id);
+
+    if (repositoryId === null) {
+      throw new TypeError("GitHub removed repository payload was malformed");
+    }
+
+    return repositoryId;
+  });
 }
 
 async function handleCiEvent(

@@ -33,6 +33,138 @@ test("accepts a valid signed GitHub event", async () => {
   });
 });
 
+test("synchronizes repository inventory when a GitHub installation is created", async () => {
+  const database = createDatabase([
+    {
+      maintainer_id: 7,
+      telegram_user_id: 812345678,
+      github_installation_id: 222333444
+    }
+  ]);
+  const installationPayload = JSON.stringify({
+    action: "created",
+    installation: { id: 222333444 },
+    repositories: [
+      {
+        id: 987654,
+        name: "example-repo",
+        full_name: "example-org/example-repo",
+        owner: { login: "example-org" }
+      },
+      {
+        id: 987655,
+        name: "second-repo",
+        full_name: "example-org/second-repo",
+        owner: { login: "example-org" }
+      }
+    ]
+  });
+
+  const response = await handleGitHubWebhook(
+    createRequest(installationPayload, { "x-github-event": "installation" }),
+    {
+      DB: database,
+      GITHUB_WEBHOOK_SECRET: secret
+    }
+  );
+
+  assert.equal(response.status, 202);
+  assert.equal(database.batches.length, 1);
+  assert.equal(database.batches[0].length, 3);
+  assert.deepEqual(database.batches[0][0].bindings, [7, 222333444]);
+  assert.deepEqual(database.batches[0][1].bindings, [
+    7,
+    987654,
+    222333444,
+    "example-org",
+    "example-repo",
+    "example-org/example-repo"
+  ]);
+  assert.deepEqual(database.batches[0][2].bindings, [
+    7,
+    987655,
+    222333444,
+    "example-org",
+    "second-repo",
+    "example-org/second-repo"
+  ]);
+});
+
+test("adds repositories made available to an existing GitHub installation", async () => {
+  const database = createDatabase([
+    {
+      maintainer_id: 7,
+      telegram_user_id: 812345678,
+      github_installation_id: 222333444
+    },
+    repositoryRow()
+  ]);
+  const installationPayload = JSON.stringify({
+    action: "added",
+    installation: { id: 222333444 },
+    repositories_added: [
+      {
+        id: 987654,
+        name: "example-repo",
+        full_name: "example-org/example-repo",
+        owner: { login: "example-org" }
+      }
+    ],
+    repositories_removed: []
+  });
+
+  const response = await handleGitHubWebhook(
+    createRequest(installationPayload, { "x-github-event": "installation_repositories" }),
+    {
+      DB: database,
+      GITHUB_WEBHOOK_SECRET: secret
+    }
+  );
+
+  assert.equal(response.status, 202);
+  const upsert = database.statements.find((statement) =>
+    statement.sql.includes("INSERT INTO repos")
+  );
+  assert.deepEqual(upsert.bindings, [
+    7,
+    987654,
+    222333444,
+    "example-org",
+    "example-repo",
+    "example-org/example-repo"
+  ]);
+});
+
+test("deactivates repositories removed from a GitHub installation", async () => {
+  const database = createDatabase([
+    {
+      maintainer_id: 7,
+      telegram_user_id: 812345678,
+      github_installation_id: 222333444
+    }
+  ]);
+  const installationPayload = JSON.stringify({
+    action: "removed",
+    installation: { id: 222333444 },
+    repositories_added: [],
+    repositories_removed: [{ id: 987654 }, { id: 987655 }]
+  });
+
+  const response = await handleGitHubWebhook(
+    createRequest(installationPayload, { "x-github-event": "installation_repositories" }),
+    {
+      DB: database,
+      GITHUB_WEBHOOK_SECRET: secret
+    }
+  );
+
+  assert.equal(response.status, 202);
+  assert.equal(database.batches.length, 1);
+  assert.equal(database.batches[0].length, 2);
+  assert.deepEqual(database.batches[0][0].bindings, [7, 222333444, 987654]);
+  assert.deepEqual(database.batches[0][1].bindings, [7, 222333444, 987655]);
+});
+
 test("persists and alerts the installation owner when a new PR links multiple issues", async () => {
   const multiIssuePayload = createMultiIssuePayload();
   const database = createDatabase([
@@ -870,6 +1002,7 @@ function reviewedPullRequestEvent() {
 function createDatabase(firstResults, allResults = []) {
   const database = {
     statements: [],
+    batches: [],
     prepare(sql) {
       const statement = {
         sql,
@@ -915,6 +1048,22 @@ function createDatabase(firstResults, allResults = []) {
 
       database.statements.push(statement);
       return statement;
+    },
+    async batch(statements) {
+      database.batches.push(statements);
+      return statements.map(() => ({
+        success: true,
+        results: [],
+        meta: {
+          changes: 1,
+          duration: 0,
+          last_row_id: 1,
+          changed_db: true,
+          rows_read: 0,
+          rows_written: 1,
+          size_after: 0
+        }
+      }));
     }
   };
 
