@@ -9,6 +9,7 @@ import {
 import {
   findRepositoryByFullName,
   listActiveRepositories,
+  updateRepositoryConfig,
   upsertIssueAssignment,
   type RepositoryRow
 } from "../db/operations.ts";
@@ -21,6 +22,10 @@ import {
   type AssignmentInstruction
 } from "./assignment-instruction.ts";
 import { sendTelegramMessage } from "./bot-api.ts";
+import {
+  parseRepositoryCommand,
+  type RepositoryCommand
+} from "./repository-command.ts";
 
 const MAX_TELEGRAM_PAYLOAD_BYTES = 1024 * 1024;
 const TELEGRAM_SECRET_HEADER = "x-telegram-bot-api-secret-token";
@@ -124,6 +129,23 @@ export async function handleTelegramWebhook(
       });
     }
 
+    if (command?.name === "repo") {
+      const repositoryCommand = parseRepositoryCommand(command.argument);
+
+      if (repositoryCommand === null) {
+        return jsonResponse({ accepted: true, handled: "repository_command_invalid" }, 202);
+      }
+
+      return handleRepositoryCommand({
+        command: repositoryCommand,
+        database: env.DB,
+        maintainerId: maintainer.id,
+        chatId: metadata.chatId,
+        token: env.TELEGRAM_BOT_TOKEN,
+        fetcher: dependencies.telegramFetcher
+      });
+    }
+
     const aiResult = await handleAiProviderTelegramInput(
       {
         command,
@@ -190,6 +212,104 @@ export async function handleTelegramWebhook(
     );
     return jsonResponse({ error: "command_failed" }, 500);
   }
+}
+
+async function handleRepositoryCommand({
+  command,
+  database,
+  maintainerId,
+  chatId,
+  token,
+  fetcher
+}: {
+  command: RepositoryCommand;
+  database: D1Database;
+  maintainerId: number;
+  chatId: number;
+  token: string;
+  fetcher?: typeof fetch;
+}): Promise<Response> {
+  const repository = await findRepositoryByFullName(
+    database,
+    maintainerId,
+    command.repository
+  );
+
+  if (repository === null || repository.active !== 1) {
+    await sendTelegramMessage({
+      token,
+      chatId,
+      text: `Repository not connected — ${command.repository}`,
+      fetcher
+    });
+    return jsonResponse({ accepted: true, handled: "repository_not_connected" }, 202);
+  }
+
+  if (command.action === "show") {
+    await sendTelegramMessage({
+      token,
+      chatId,
+      text: formatRepositorySettings(repository),
+      fetcher
+    });
+    return jsonResponse({ accepted: true, handled: "repository_settings_shown" }, 202);
+  }
+
+  const config = {
+    mergePermission: repository.merge_permission === 1,
+    mergeMethod: repository.merge_method,
+    reviewStrictness: repository.review_strictness ?? "standard",
+    customGuidance: repository.custom_guidance
+  };
+  let setting: string;
+  let value: string;
+
+  if (command.action === "merge") {
+    config.mergePermission = command.value;
+    setting = "Merge";
+    value = command.value ? "on" : "off";
+  } else if (command.action === "method") {
+    config.mergeMethod = command.value;
+    setting = "Method";
+    value = command.value;
+  } else if (command.action === "strictness") {
+    config.reviewStrictness = command.value;
+    setting = "Strictness";
+    value = command.value;
+  } else {
+    config.customGuidance = command.value;
+    setting = "Guidance";
+    value = command.value ?? "none";
+  }
+
+  const updated = await updateRepositoryConfig(
+    database,
+    maintainerId,
+    repository.github_repository_id,
+    config
+  );
+
+  if (updated === null || updated.active !== 1) {
+    throw new Error("Repository was not available after configuration update");
+  }
+
+  await sendTelegramMessage({
+    token,
+    chatId,
+    text: `Repository updated — ${updated.full_name}\n${setting}: ${value}`,
+    fetcher
+  });
+  return jsonResponse({ accepted: true, handled: "repository_settings_updated" }, 202);
+}
+
+function formatRepositorySettings(repository: RepositoryRow): string {
+  return [
+    `Repository settings — ${repository.full_name}`,
+    `Merge: ${repository.merge_permission === 1 ? "on" : "off"}`,
+    `Method: ${repository.merge_method}`,
+    `Strictness: ${repository.review_strictness ?? "standard"}`,
+    `Guidance: ${repository.custom_guidance ?? "none"}`
+  ].join("\n");
 }
 
 async function handleAssignmentInstruction({

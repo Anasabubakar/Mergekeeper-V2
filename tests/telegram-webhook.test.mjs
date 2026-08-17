@@ -172,6 +172,143 @@ test("creates a state-bound GitHub App installation link", async () => {
   assert.match(database.statements[1].bindings[0], /^[a-f0-9]{64}$/);
 });
 
+test("shows repository settings with the standard default", async () => {
+  const database = createDatabase({
+    firstResults: [maintainer(7, 812345678), repositoryRow()]
+  });
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(812345678, "/repo example-org/example-repo show")),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), {
+    accepted: true,
+    handled: "repository_settings_shown"
+  });
+  assert.equal(
+    messages[0].text,
+    [
+      "Repository settings — example-org/example-repo",
+      "Merge: off",
+      "Method: squash",
+      "Strictness: standard",
+      "Guidance: none"
+    ].join("\n")
+  );
+});
+
+test("updates one repository setting without overwriting the others", async () => {
+  const repository = repositoryRow({
+    reviewStrictness: "strict",
+    customGuidance: "Require regression tests."
+  });
+  const updated = { ...repository, merge_permission: 1 };
+  const database = createDatabase({
+    firstResults: [maintainer(7, 812345678), repository, updated]
+  });
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(812345678, "/repo example-org/example-repo merge on")),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), {
+    accepted: true,
+    handled: "repository_settings_updated"
+  });
+  const update = database.statements.find((statement) =>
+    statement.sql.includes("UPDATE repos") && statement.sql.includes("merge_permission")
+  );
+  assert.deepEqual(update.bindings, [
+    1,
+    "squash",
+    "strict",
+    "Require regression tests.",
+    7,
+    repository.github_repository_id
+  ]);
+  assert.equal(
+    messages[0].text,
+    "Repository updated — example-org/example-repo\nMerge: on"
+  );
+});
+
+test("updates repository method, strictness, and guidance through the same config path", async () => {
+  const cases = [
+    {
+      command: "/repo example-org/example-repo method merge",
+      expectedBinding: "merge",
+      bindingIndex: 1,
+      message: "Method: merge"
+    },
+    {
+      command: "/repo example-org/example-repo strictness strict",
+      expectedBinding: "strict",
+      bindingIndex: 2,
+      message: "Strictness: strict"
+    },
+    {
+      command: "/repo example-org/example-repo guidance Require regression tests.",
+      expectedBinding: "Require regression tests.",
+      bindingIndex: 3,
+      message: "Guidance: Require regression tests."
+    },
+    {
+      command: "/repo example-org/example-repo guidance clear",
+      expectedBinding: null,
+      bindingIndex: 3,
+      message: "Guidance: none"
+    }
+  ];
+
+  for (const item of cases) {
+    const repository = repositoryRow();
+    const database = createDatabase({
+      firstResults: [maintainer(7, 812345678), repository, repository]
+    });
+    const messages = [];
+    const response = await handleTelegramWebhook(
+      createRequest(createUpdate(812345678, item.command)),
+      { ...env, DB: database },
+      { telegramFetcher: createTelegramFetcher(messages) }
+    );
+
+    assert.equal(response.status, 202);
+    const update = database.statements.find((statement) =>
+      statement.sql.includes("UPDATE repos") && statement.sql.includes("merge_permission")
+    );
+    assert.equal(update.bindings[item.bindingIndex], item.expectedBinding);
+    assert.equal(
+      messages[0].text,
+      `Repository updated — example-org/example-repo\n${item.message}`
+    );
+  }
+});
+
+test("reports a repository settings command for an unconnected repository", async () => {
+  const database = createDatabase({
+    firstResults: [maintainer(7, 812345678), null]
+  });
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(812345678, "/repo missing/repo show")),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), {
+    accepted: true,
+    handled: "repository_not_connected"
+  });
+  assert.equal(messages[0].text, "Repository not connected — missing/repo");
+});
+
 test("stores a repository-qualified assignment instruction", async () => {
   const repository = repositoryRow();
   const assignment = assignmentRow();
@@ -478,7 +615,12 @@ function createDatabase({ firstResults = [], allResults = [], batchResults = [] 
   return database;
 }
 
-function repositoryRow({ id = 19, fullName = "example-org/example-repo" } = {}) {
+function repositoryRow({
+  id = 19,
+  fullName = "example-org/example-repo",
+  reviewStrictness = null,
+  customGuidance = null
+} = {}) {
   const [owner, name] = fullName.split("/");
   return {
     id,
@@ -490,8 +632,8 @@ function repositoryRow({ id = 19, fullName = "example-org/example-repo" } = {}) 
     full_name: fullName,
     merge_permission: 0,
     merge_method: "squash",
-    review_strictness: null,
-    custom_guidance: null,
+    review_strictness: reviewStrictness,
+    custom_guidance: customGuidance,
     connected_mcp_json: "[]",
     active: 1,
     created_at: "2026-08-16 12:00:00",
