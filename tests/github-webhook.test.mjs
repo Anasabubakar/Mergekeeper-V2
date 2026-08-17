@@ -123,6 +123,70 @@ test("does not send the multiple-issue alert twice for one GitHub delivery", asy
   );
 });
 
+test("persists and alerts when a new PR has no linked issue", async () => {
+  const database = createDatabase([
+    {
+      maintainer_id: 7,
+      telegram_user_id: 812345678,
+      github_installation_id: 222333444
+    },
+    { id: 19 },
+    { id: 23 }
+  ]);
+  const kv = createKv();
+  let telegramRequest;
+  const noIssuePayload = JSON.stringify({
+    action: "opened",
+    installation: { id: 222333444 },
+    repository: {
+      id: 987654,
+      full_name: "example-org/example-repo",
+      name: "example-repo",
+      owner: { login: "example-org" }
+    },
+    pull_request: {
+      id: 777888,
+      number: 73,
+      title: "Unlinked change",
+      body: "This description has no issue reference.",
+      base: { ref: "main" },
+      head: { sha: "abc123" },
+      user: { id: 12345, login: "octocat" }
+    }
+  });
+
+  await handleGitHubWebhook(
+    createRequest(noIssuePayload),
+    {
+      DB: database,
+      GITHUB_WEBHOOK_SECRET: secret,
+      KV: kv,
+      TELEGRAM_BOT_TOKEN: "1234567890:telegram-test-token"
+    },
+    {
+      telegramFetcher: async (input, init) => {
+        telegramRequest = new Request(input, init);
+        return Response.json({ ok: true, result: { message_id: 81 } });
+      }
+    }
+  );
+
+  assert.deepEqual(await telegramRequest.json(), {
+    chat_id: 812345678,
+    text: [
+      "⚠️ Missing issue — example-org/example-repo #73",
+      "Opened by: octocat",
+      "No linked issue found. Link an issue before review."
+    ].join("\n")
+  });
+  const prInsert = database.statements.find((statement) =>
+    statement.sql.includes("INSERT INTO pr_events")
+  );
+  assert.equal(prInsert.bindings[8], "missing_linked_issue");
+  assert.equal(prInsert.bindings[10], "needs_maintainer_decision");
+  assert.equal(kv.values.get("github:delivery:delivery-123"), "completed");
+});
+
 test("validates one linked issue, persists assignment state, and sends the new-PR notice", async () => {
   const encryptedProviderKey = await encryptProviderApiKey("sk-test-provider-key", {
     maintainerId: 7,

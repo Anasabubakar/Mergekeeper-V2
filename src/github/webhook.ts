@@ -339,10 +339,6 @@ async function handlePullRequestEvent(
     fullName
   );
 
-  if (linkedIssueNumbers.length === 0) {
-    return;
-  }
-
   const installationOwner = await findActiveInstallationOwner(env.DB, installationId);
 
   if (installationOwner === null) {
@@ -366,6 +362,34 @@ async function handlePullRequestEvent(
       name,
       fullName
     });
+
+    if (linkedIssueNumbers.length === 0) {
+      await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
+        pullRequestId,
+        prNumber: pullRequestNumber,
+        openerHandle,
+        openerGitHubId,
+        status: "missing_linked_issue",
+        scopeCheckResult: "needs_maintainer_decision",
+        reviewSummary: "No linked issue was found in the pull request description.",
+        lastDeliveryId: delivery
+      });
+      await sendTelegramMessage({
+        token: env.TELEGRAM_BOT_TOKEN,
+        chatId: installationOwner.telegramUserId,
+        text:
+          "\u26a0\ufe0f Missing issue \u2014 " +
+          fullName +
+          " #" +
+          pullRequestNumber +
+          "\nOpened by: " +
+          openerHandle +
+          "\nNo linked issue found. Link an issue before review.",
+        fetcher: telegramFetcher
+      });
+      await completeDelivery(env.KV, deliveryKey);
+      return;
+    }
 
     if (linkedIssueNumbers.length > 1) {
       await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
