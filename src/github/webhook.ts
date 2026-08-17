@@ -757,7 +757,7 @@ async function handlePullRequestEvent(
         provider,
         input: {
           repository: fullName,
-          reviewStrictness: repositoryRow.review_strictness,
+          reviewStrictness: repositoryRow.review_strictness ?? "standard",
           customGuidance: repositoryRow.custom_guidance,
           conventions: memories.map((memory) => memory.content),
           issue: {

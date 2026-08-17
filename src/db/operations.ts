@@ -8,7 +8,7 @@ export interface RepositoryRow {
   full_name: string;
   merge_permission: number;
   merge_method: "squash" | "merge";
-  review_strictness: string | null;
+  review_strictness: ReviewStrictness | null;
   custom_guidance: string | null;
   connected_mcp_json: string;
   active: number;
@@ -27,9 +27,11 @@ export interface RepositoryInput {
 export interface RepositoryConfig {
   mergePermission: boolean;
   mergeMethod: "squash" | "merge";
-  reviewStrictness: string | null;
+  reviewStrictness: ReviewStrictness;
   customGuidance: string | null;
 }
+
+export type ReviewStrictness = "standard" | "strict";
 
 export interface InstallationRepositoryInput extends RepositoryInput {}
 
@@ -131,9 +133,10 @@ export async function upsertRepository(
          github_installation_id,
          owner,
          name,
-         full_name
+         full_name,
+         review_strictness
        )
-       VALUES (?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, 'standard')
        ON CONFLICT (maintainer_id, github_repository_id) DO UPDATE SET
          github_installation_id = excluded.github_installation_id,
          owner = excluded.owner,
@@ -296,7 +299,7 @@ export async function updateRepositoryConfig(
   assertPositiveSafeInteger(maintainerId, "Maintainer ID");
   assertPositiveSafeInteger(repositoryId, "GitHub repository ID");
   assertMergeMethod(config.mergeMethod);
-  assertOptionalString(config.reviewStrictness, "Review strictness");
+  assertReviewStrictness(config.reviewStrictness);
   assertOptionalString(config.customGuidance, "Custom guidance");
 
   await database
@@ -313,7 +316,7 @@ export async function updateRepositoryConfig(
     .bind(
       config.mergePermission ? 1 : 0,
       config.mergeMethod,
-      config.reviewStrictness ?? null,
+      config.reviewStrictness,
       config.customGuidance ?? null,
       maintainerId,
       repositoryId
@@ -796,9 +799,10 @@ function repositoryUpsertStatement(
          github_installation_id,
          owner,
          name,
-         full_name
+         full_name,
+         review_strictness
        )
-       VALUES (?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, 'standard')
        ON CONFLICT (maintainer_id, github_repository_id) DO UPDATE SET
          github_installation_id = excluded.github_installation_id,
          owner = excluded.owner,
@@ -838,5 +842,11 @@ function assertOptionalString(value: string | null | undefined, label: string): 
 function assertMergeMethod(value: string): asserts value is "squash" | "merge" {
   if (value !== "squash" && value !== "merge") {
     throw new TypeError("Merge method must be squash or merge");
+  }
+}
+
+function assertReviewStrictness(value: string): asserts value is ReviewStrictness {
+  if (value !== "standard" && value !== "strict") {
+    throw new TypeError("Review strictness must be standard or strict");
   }
 }

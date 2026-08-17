@@ -65,7 +65,61 @@ test("calls an OpenAI-compatible chat completions endpoint and validates a clean
   const requestBody = await capturedRequest.json();
   assert.equal(requestBody.model, "gpt-5.6-sol");
   assert.equal(requestBody.messages[0].role, "system");
+  assert.match(requestBody.messages[0].content, /behavioral code changes require automated tests/);
   assert.deepEqual(JSON.parse(requestBody.messages[1].content), input);
+});
+
+test("defines standard review without adding a general test requirement", async () => {
+  let capturedRequest;
+
+  await reviewPullRequest({
+    provider,
+    input: { ...input, reviewStrictness: "standard" },
+    fetcher: async (request, init) => {
+      capturedRequest = new Request(request, init);
+      return Response.json({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                scope: "in_scope",
+                verdict: "clean",
+                summary: "The change matches the issue.",
+                findings: []
+              })
+            }
+          }
+        ]
+      });
+    }
+  });
+
+  const requestBody = await capturedRequest.json();
+  assert.match(
+    requestBody.messages[0].content,
+    /require tests only when the linked issue or repository guidance explicitly requires them/
+  );
+  assert.doesNotMatch(
+    requestBody.messages[0].content,
+    /behavioral code changes require automated tests/
+  );
+});
+
+test("rejects unsupported review strictness before calling the provider", async () => {
+  let calls = 0;
+
+  await assert.rejects(
+    reviewPullRequest({
+      provider,
+      input: { ...input, reviewStrictness: "relaxed" },
+      fetcher: async () => {
+        calls += 1;
+        return Response.json({});
+      }
+    }),
+    /review input is incomplete/
+  );
+  assert.equal(calls, 0);
 });
 
 test("accepts text-part content and returns actionable findings", async () => {

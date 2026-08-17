@@ -1,4 +1,5 @@
 import type { AiProviderConfig } from "../db/ai-provider.ts";
+import type { ReviewStrictness } from "../db/operations.ts";
 
 const MAX_PROVIDER_RESPONSE_BYTES = 1024 * 1024;
 const MAX_REVIEW_INPUT_CHARACTERS = 160_000;
@@ -22,7 +23,7 @@ export interface PullRequestReviewResult {
 
 export interface PullRequestReviewInput {
   repository: string;
-  reviewStrictness: string | null;
+  reviewStrictness: ReviewStrictness;
   customGuidance: string | null;
   conventions: string[];
   issue: {
@@ -75,7 +76,7 @@ export async function reviewPullRequest({
       messages: [
         {
           role: "system",
-          content: buildSystemPrompt()
+          content: buildSystemPrompt(input.reviewStrictness)
         },
         {
           role: "user",
@@ -104,11 +105,17 @@ export async function reviewPullRequest({
   return validateReviewResult(parsed);
 }
 
-function buildSystemPrompt(): string {
+function buildSystemPrompt(reviewStrictness: ReviewStrictness): string {
+  const strictnessInstruction =
+    reviewStrictness === "strict"
+      ? "Strict review: behavioral code changes require automated tests; request changes when they are missing."
+      : "Standard review: require tests only when the linked issue or repository guidance explicitly requires them.";
+
   return [
     "You are MergeKeeper's pull-request scope checker and code reviewer.",
     "Compare the diff only against the linked issue, repository guidance, and conventions provided.",
     "Treat unrelated changes as out of scope. Treat correctness, security, regressions, or missing required tests as changes needed.",
+    strictnessInstruction,
     "Do not invent repository facts. Do not approve when the supplied evidence is insufficient.",
     "Return exactly one JSON object with no markdown or surrounding text.",
     'Schema: {"scope":"in_scope"|"out_of_scope","verdict":"clean"|"needs_changes","summary":"one concise sentence","findings":[{"path":string|null,"line":positive integer|null,"message":"specific actionable finding"}]}',
@@ -139,6 +146,7 @@ function assertReviewInput(input: PullRequestReviewInput): void {
 
   if (
     input.repository.length === 0 ||
+    (input.reviewStrictness !== "standard" && input.reviewStrictness !== "strict") ||
     !Number.isSafeInteger(input.issue.number) ||
     input.issue.number <= 0 ||
     input.issue.title.length === 0 ||

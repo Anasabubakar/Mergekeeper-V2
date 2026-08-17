@@ -97,10 +97,25 @@ test("rejects unsupported repository merge methods", async () => {
     updateRepositoryConfig(database, 1, 987654, {
       mergePermission: true,
       mergeMethod: "rebase",
-      reviewStrictness: null,
+      reviewStrictness: "standard",
       customGuidance: null
     }),
     /squash or merge/
+  );
+  assert.equal(database.statements.length, 0);
+});
+
+test("rejects unsupported repository review strictness", async () => {
+  const database = createDatabase();
+
+  await assert.rejects(
+    updateRepositoryConfig(database, 1, 987654, {
+      mergePermission: false,
+      mergeMethod: "squash",
+      reviewStrictness: "relaxed",
+      customGuidance: null
+    }),
+    /standard or strict/
   );
   assert.equal(database.statements.length, 0);
 });
