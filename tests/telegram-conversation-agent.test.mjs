@@ -218,6 +218,36 @@ test("fails closed on an invalid model action", async () => {
   assert.equal(database.statements.some((statement) => statement.sql.includes("pull_request_controls")), false);
 });
 
+test("explains provider authentication failures without exposing credentials", async () => {
+  const messages = [];
+  const database = createDatabase({
+    firstResults: [providerRow(), null],
+    allResults: [result({ results: [repositoryRow()] }), result({ results: [] }), result({ results: [] }), result({ results: [] })]
+  });
+
+  const handled = await handleConversationalTelegramMessage({
+    database,
+    maintainerId: 1,
+    encryptionKey,
+    text: "hello",
+    chatId: 6276900263,
+    token: "123:test",
+    fetcher: async (input, init) => {
+      const request = new Request(input, init);
+      if (request.url.includes("api.telegram.org")) {
+        messages.push(await request.json());
+        return Response.json({ ok: true, result: { message_id: 1 } });
+      }
+      return new Response(JSON.stringify({ error: { message: "invalid api key" } }), { status: 401, headers: { "content-type": "application/json" } });
+    }
+  });
+
+  assert.equal(handled, "conversation_failed");
+  assert.match(messages.at(-1).text, /rejected its API key \(401\)/);
+  assert.match(messages.at(-1).text, /\/ai/);
+  assert.equal(messages.at(-1).text.includes(provider.apiKey), false);
+});
+
 function providerRow() {
   return {
     ai_base_url: provider.baseUrl,

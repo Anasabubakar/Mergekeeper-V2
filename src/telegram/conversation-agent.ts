@@ -20,6 +20,16 @@ import { executePullRequestAction } from "./pull-request-action.ts";
 const MAX_RESPONSE_BYTES = 512 * 1024;
 const MAX_REPLY_LENGTH = 4000;
 
+class AiConversationProviderError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super("AI conversation provider request failed");
+    this.name = "AiConversationProviderError";
+    this.status = status;
+  }
+}
+
 type ConversationAction =
   | { kind: "scope"; repository: string; issueNumber: number; note: string }
   | { kind: "prioritize"; repository: string; issueNumber: number }
@@ -108,9 +118,14 @@ export async function handleConversationalTelegramMessage({
     console.error(JSON.stringify({
       log: "telegram_conversation_failed",
       maintainerId,
-      message: error instanceof Error ? error.message : "unknown_error"
+      code: error instanceof AiConversationProviderError ? "provider_request_failed" : "internal_error",
+      providerStatus: error instanceof AiConversationProviderError ? error.status : null
     }));
-    const reply = "I couldn’t safely process that request. No action was taken. Please rephrase it with the repository and issue or PR number.";
+    const reply = error instanceof AiConversationProviderError && error.status === 401
+      ? "The configured AI provider rejected its API key (401). No action was taken. Use /ai to reconnect the provider, then send your message again. Recommended: AgentRouter https://agentrouter.org/register?aff=LSWT"
+      : error instanceof AiConversationProviderError
+        ? "The configured AI provider could not process that request. No action was taken. Use /ai to check the provider settings, then try again."
+        : "I couldn’t safely process that request. No action was taken. Please try again.";
     await addTelegramConversationMessage(database, maintainerId, "assistant", reply);
     await sendTelegramMessage({ token, chatId, text: reply, fetcher });
     return "conversation_failed";
@@ -190,7 +205,7 @@ async function runConversationAgent(
     }
   );
   const body = await readJson(response);
-  if (!response.ok) throw new Error(`AI conversation request failed with ${response.status}`);
+  if (!response.ok) throw new AiConversationProviderError(response.status);
   return parseConversationResponse(body);
 }
 
