@@ -15,6 +15,7 @@ import {
   createGitHubPullRequestReview
 } from "../github/review-client.ts";
 import { sendTelegramMessage } from "../telegram/bot-api.ts";
+import { formatTelegramPreMergeStatus } from "../messages/templates.ts";
 
 export type MergeDecisionOutcome =
   | "approved"
@@ -173,17 +174,12 @@ export async function evaluateMergeDecision({
     await sendTelegramMessage({
       token: telegramToken,
       chatId: telegramUserId,
-      text:
-        " Status \u2014 " +
-        repository.full_name +
-        " #" +
-        pullRequest.pr_number +
-        "\nIssue: #" +
-        pullRequest.linked_issue_number +
-        "\nScope: \u2705 in scope" +
-        "\nCI: \u2705 passing" +
-        "\nReview: " +
-        reviewSummary,
+      text: formatTelegramPreMergeStatus({
+        repository: repository.full_name,
+        pullRequestNumber: pullRequest.pr_number,
+        issueNumber: pullRequest.linked_issue_number,
+        reviewSummary
+      }),
       fetcher: telegramFetcher
     });
 

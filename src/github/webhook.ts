@@ -16,6 +16,10 @@ import {
 import { loadAiProviderConfig } from "../db/ai-provider.ts";
 import { determineAssignmentStatus } from "../review/assignment-status.ts";
 import {
+  formatTelegramNewPr,
+  formatTelegramOutOfScope
+} from "../messages/templates.ts";
+import {
   AiProviderError,
   reviewPullRequest,
   type PullRequestReviewResult
@@ -652,15 +656,12 @@ async function handlePullRequestEvent(
       await sendTelegramMessage({
         token: env.TELEGRAM_BOT_TOKEN,
         chatId: installationOwner.telegramUserId,
-        text:
-          " New PR \u2014 " +
-          fullName +
-          "\nIssue: #" +
-          issue.number +
-          " \u2014 " +
-          issue.title +
-          "\nOpened by: " +
-          openerHandle,
+        text: formatTelegramNewPr({
+          repository: fullName,
+          issueNumber: issue.number,
+          issueTitle: issue.title,
+          contributor: openerHandle
+        }),
         fetcher: telegramFetcher
       });
     }
@@ -950,14 +951,11 @@ async function applyReviewResult({
       await sendTelegramMessage({
         token: telegramToken,
         chatId: telegramUserId,
-        text:
-          "\u26a0\ufe0f Out of scope \u2014 " +
-          repository +
-          " #" +
-          pullRequestNumber +
-          "\nLinked to #" +
-          issueNumber +
-          " but diff doesn't match.\nYour call \u2014 reply to merge / close / comment.",
+        text: formatTelegramOutOfScope({
+          repository,
+          pullRequestNumber,
+          issueNumber
+        }),
         fetcher: telegramFetcher
       });
     } catch (error) {
