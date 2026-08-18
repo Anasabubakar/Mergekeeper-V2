@@ -47,6 +47,23 @@ export function validateRepositoryAgentConfig(value: unknown): RepositoryAgentCo
   return config as RepositoryAgentConfig;
 }
 
+export function repositoryAgentInstanceName(maintainerId: number, repositoryId: number): string {
+  if (!isPositiveSafeInteger(maintainerId) || !isPositiveSafeInteger(repositoryId)) {
+    throw new TypeError("Repository agent IDs must be positive integers");
+  }
+
+  const digest = createHash("sha256")
+    .update(`mergekeeper:repository:${maintainerId}:${repositoryId}`, "utf8")
+    .digest("hex")
+    .slice(0, 24);
+
+  return `repo-${digest}`;
+}
+
+export function repositoryAgentCallbackPath(maintainerId: number, repositoryId: number): string {
+  return `mcp/oauth/${repositoryAgentInstanceName(maintainerId, repositoryId)}`;
+}
+
 function assertRepositorySegment(value: unknown, label: string): asserts value is string {
   if (
     typeof value !== "string" ||
@@ -71,3 +88,4 @@ function isPositiveSafeInteger(value: unknown): value is number {
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
+import { createHash } from "node:crypto";

@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { validateRepositoryAgentConfig } from "../src/agents/repository-agent-config.ts";
+import {
+  repositoryAgentCallbackPath,
+  repositoryAgentInstanceName,
+  validateRepositoryAgentConfig
+} from "../src/agents/repository-agent-config.ts";
 
 test("validates repository agent identity and tenant metadata", () => {
   assert.deepEqual(
@@ -40,4 +44,11 @@ test("rejects repository agent identity mismatches", () => {
       }),
     /full name must match/
   );
+});
+
+test("uses an opaque stable repository-agent name and OAuth callback path", () => {
+  const instanceName = repositoryAgentInstanceName(7, 4);
+
+  assert.match(instanceName, /^repo-[a-f0-9]{24}$/);
+  assert.equal(repositoryAgentCallbackPath(7, 4), `mcp/oauth/${instanceName}`);
 });

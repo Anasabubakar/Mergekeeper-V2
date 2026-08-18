@@ -1,6 +1,7 @@
 import { handleGitHubWebhook } from "./github/webhook.ts";
 import { handleGitHubSetup } from "./github/setup.ts";
 import { handleTelegramWebhook } from "./telegram/webhook.ts";
+import { getRepositoryAgentStubByName } from "./agents/repository-agent-client.ts";
 
 export { RepositoryAgent } from "./agents/repository-agent.ts";
 export type { RepositoryAgentConfig } from "./agents/repository-agent-config.ts";
@@ -15,6 +16,11 @@ const JSON_HEADERS = {
 export default {
   async fetch(request, env, ctx): Promise<Response> {
     const url = new URL(request.url);
+
+    const mcpCallbackMatch = /^\/mcp\/oauth\/(repo-[a-f0-9]{24})$/.exec(url.pathname);
+    if (mcpCallbackMatch !== null) {
+      return getRepositoryAgentStubByName(env.REPOSITORY_AGENT, mcpCallbackMatch[1]).fetch(request);
+    }
 
     if (url.pathname === "/webhooks/github") {
       return handleGitHubWebhook(request, env, {
