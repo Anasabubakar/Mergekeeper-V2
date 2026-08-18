@@ -73,7 +73,7 @@ test("blocks auto-merge when no CI is reported", async () => {
 
   assert.equal(outcome, "ci_missing");
   assert.equal(writeCalls, 0);
-  assert.deepEqual(database.statements[0].bindings.slice(0, 2), ["missing", "delivery-2"]);
+  assert.deepEqual(database.statements[1].bindings.slice(0, 2), ["missing", "delivery-2"]);
 });
 
 test("approves but does not merge when repository merge permission is disabled", async () => {
@@ -100,7 +100,7 @@ test("approves but does not merge when repository merge permission is disabled",
   assert.equal(requests.some((request) => request.url.endsWith("/merge")), false);
   const reviewRequest = requests.find((request) => request.url.endsWith("/reviews"));
   assert.equal((await reviewRequest.json()).event, "APPROVE");
-  assert.deepEqual(database.statements[2].bindings, ["approved", 7, 19, 777888]);
+  assert.deepEqual(database.statements[3].bindings, ["approved", 7, 19, 777888]);
 });
 
 test("sends the digest, merges, and posts point eligibility for the recorded assignee", async () => {
@@ -144,7 +144,7 @@ test("sends the digest, merges, and posts point eligibility for the recorded ass
   assert.deepEqual(await mergeRequest.json(), { sha: "abc123", merge_method: "squash" });
   const commentRequest = requests.find((request) => request.url.endsWith("/issues/73/comments"));
   assert.match((await commentRequest.json()).body, /Point eligible: @octocat/);
-  assert.deepEqual(database.statements[2].bindings, ["merged", 7, 19, 777888]);
+  assert.deepEqual(database.statements[4].bindings, ["merged", 7, 19, 777888]);
 });
 
 test("does not claim a merge when the reviewed head changed", async () => {
@@ -178,6 +178,30 @@ test("does not claim a merge when the reviewed head changed", async () => {
   });
 
   assert.equal(outcome, "head_changed");
+  assert.equal(database.statements.length, 2);
+});
+
+test("blocks approval and merge while the maintainer hold is active", async () => {
+  const database = createDatabase([], [{ hold: 1 }]);
+  let githubCalls = 0;
+
+  const outcome = await evaluateMergeDecision({
+    database,
+    maintainerId: 7,
+    repository,
+    pullRequest,
+    deliveryId: "delivery-2",
+    installationToken: "ghs_example-token",
+    telegramUserId: 812345678,
+    telegramToken: "1234567890:telegram-test-token",
+    githubFetcher: async () => {
+      githubCalls += 1;
+      return Response.json({});
+    }
+  });
+
+  assert.equal(outcome, "held");
+  assert.equal(githubCalls, 0);
   assert.equal(database.statements.length, 1);
 });
 
@@ -233,7 +257,7 @@ function passingGitHubFetcher(requests) {
   };
 }
 
-function createDatabase(runResults) {
+function createDatabase(runResults, firstResults = []) {
   const database = {
     statements: [],
     prepare(sql) {
@@ -246,6 +270,9 @@ function createDatabase(runResults) {
         },
         async run() {
           return runResults.shift() ?? result({ changes: 1 });
+        },
+        async first() {
+          return firstResults.shift() ?? null;
         }
       };
 

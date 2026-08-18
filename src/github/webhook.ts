@@ -2,7 +2,9 @@ import { verifyGitHubWebhookSignature } from "./webhook-signature.ts";
 import { findActiveInstallationOwner } from "../db/onboarding.ts";
 import {
   deactivateInstallationRepositories,
+  findIssueControl,
   findIssueAssignment,
+  findPullRequestControl,
   findPullRequestEvent,
   findPullRequestEventByHeadSha,
   findRepositoryByGitHubId,
@@ -666,6 +668,30 @@ async function handlePullRequestEvent(
       });
     }
 
+    const pullRequestControl = await findPullRequestControl(
+      env.DB,
+      installationOwner.maintainerId,
+      repositoryRow.id,
+      pullRequestNumber
+    );
+    if (pullRequestControl?.hold === 1) {
+      await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
+        pullRequestId,
+        prNumber: pullRequestNumber,
+        linkedIssueId: issue.id,
+        linkedIssueNumber: issue.number,
+        openerHandle,
+        openerGitHubId,
+        status: "held",
+        scopeCheckResult: "pending",
+        reviewSummary: "Review and merge are paused by the maintainer.",
+        assignmentStatus,
+        lastDeliveryId: delivery
+      });
+      await completeDelivery(env.KV, deliveryKey);
+      return;
+    }
+
     if (env.AI_CONFIG_ENCRYPTION_KEY === undefined) {
       throw new Error("AI provider credential decryption is unavailable");
     }
@@ -755,12 +781,19 @@ async function handlePullRequestEvent(
         undefined,
         50
       );
+      const issueControl = await findIssueControl(
+        env.DB,
+        installationOwner.maintainerId,
+        repositoryRow.id,
+        issue.number
+      );
       const review = await reviewPullRequest({
         provider,
         input: {
           repository: fullName,
           reviewStrictness: repositoryRow.review_strictness ?? "standard",
           customGuidance: repositoryRow.custom_guidance,
+          issueScopeNote: issueControl?.scope_note ?? null,
           conventions: memories.map((memory) => memory.content),
           issue: {
             number: issue.number,

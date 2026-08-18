@@ -25,6 +25,7 @@ export interface PullRequestReviewInput {
   repository: string;
   reviewStrictness: ReviewStrictness;
   customGuidance: string | null;
+  issueScopeNote?: string | null;
   conventions: string[];
   issue: {
     number: number;
@@ -114,6 +115,7 @@ function buildSystemPrompt(reviewStrictness: ReviewStrictness): string {
   return [
     "You are MergeKeeper's pull-request scope checker and code reviewer.",
     "Compare the diff only against the linked issue, repository guidance, and conventions provided.",
+    "When issueScopeNote is present, treat it as the maintainer's explicit scope instruction for this issue.",
     "Treat unrelated changes as out of scope. Treat correctness, security, regressions, or missing required tests as changes needed.",
     strictnessInstruction,
     "Do not invent repository facts. Do not approve when the supplied evidence is insufficient.",

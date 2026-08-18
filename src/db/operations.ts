@@ -120,6 +120,90 @@ export interface AgentMemoryInput {
   embeddingRef?: string | null;
 }
 
+export interface IssueControlRow {
+  maintainer_id: number;
+  repo_id: number;
+  issue_number: number;
+  scope_note: string | null;
+  priority: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PullRequestControlRow {
+  maintainer_id: number;
+  repo_id: number;
+  pr_number: number;
+  hold: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export async function upsertIssueControl(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  issueNumber: number,
+  input: { scopeNote?: string | null; priority?: boolean }
+): Promise<IssueControlRow | null> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertPositiveSafeInteger(issueNumber, "Issue number");
+  assertOptionalString(input.scopeNote, "Issue scope note");
+  await database.prepare(
+    `INSERT INTO issue_controls (maintainer_id, repo_id, issue_number, scope_note, priority)
+     VALUES (?, ?, ?, ?, COALESCE(?, 0))
+     ON CONFLICT (repo_id, issue_number) DO UPDATE SET
+       maintainer_id = excluded.maintainer_id,
+       scope_note = COALESCE(excluded.scope_note, issue_controls.scope_note),
+       priority = COALESCE(?, issue_controls.priority),
+       updated_at = CURRENT_TIMESTAMP`
+  ).bind(
+    maintainerId,
+    repoId,
+    issueNumber,
+    input.scopeNote ?? null,
+    input.priority === undefined ? null : input.priority ? 1 : 0,
+    input.priority === undefined ? null : input.priority ? 1 : 0
+  ).run();
+  return findIssueControl(database, maintainerId, repoId, issueNumber);
+}
+
+export async function findIssueControl(database: D1Database, maintainerId: number, repoId: number, issueNumber: number): Promise<IssueControlRow | null> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertPositiveSafeInteger(issueNumber, "Issue number");
+  return database.prepare(
+    `SELECT maintainer_id, repo_id, issue_number, scope_note, priority, created_at, updated_at
+     FROM issue_controls WHERE maintainer_id = ? AND repo_id = ? AND issue_number = ?`
+  ).bind(maintainerId, repoId, issueNumber).first<IssueControlRow>();
+}
+
+export async function upsertPullRequestHold(database: D1Database, maintainerId: number, repoId: number, prNumber: number, hold: boolean): Promise<PullRequestControlRow | null> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertPositiveSafeInteger(prNumber, "Pull request number");
+  await database.prepare(
+    `INSERT INTO pull_request_controls (maintainer_id, repo_id, pr_number, hold)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT (repo_id, pr_number) DO UPDATE SET
+       maintainer_id = excluded.maintainer_id,
+       hold = excluded.hold,
+       updated_at = CURRENT_TIMESTAMP`
+  ).bind(maintainerId, repoId, prNumber, hold ? 1 : 0).run();
+  return findPullRequestControl(database, maintainerId, repoId, prNumber);
+}
+
+export async function findPullRequestControl(database: D1Database, maintainerId: number, repoId: number, prNumber: number): Promise<PullRequestControlRow | null> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertPositiveSafeInteger(prNumber, "Pull request number");
+  return database.prepare(
+    `SELECT maintainer_id, repo_id, pr_number, hold, created_at, updated_at
+     FROM pull_request_controls WHERE maintainer_id = ? AND repo_id = ? AND pr_number = ?`
+  ).bind(maintainerId, repoId, prNumber).first<PullRequestControlRow>();
+}
+
 export async function upsertRepository(
   database: D1Database,
   maintainerId: number,
@@ -624,6 +708,34 @@ export async function findPullRequestEvent(
          AND github_pull_request_id = ?`
     )
     .bind(maintainerId, repoId, pullRequestId)
+    .first<PullRequestEventRow>();
+}
+
+export async function findPullRequestEventByNumber(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  prNumber: number
+): Promise<PullRequestEventRow | null> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertPositiveSafeInteger(prNumber, "Pull request number");
+
+  return database
+    .prepare(
+      `SELECT id, maintainer_id, repo_id, github_pull_request_id, pr_number,
+              linked_issue_id, linked_issue_number, opener_handle, opener_github_id,
+              status, ci_status, scope_check_result, review_summary,
+              assignment_status, last_reviewed_head_sha, last_delivery_id,
+              created_at, updated_at
+       FROM pr_events
+       WHERE maintainer_id = ?
+         AND repo_id = ?
+         AND pr_number = ?
+       ORDER BY updated_at DESC, id DESC
+       LIMIT 1`
+    )
+    .bind(maintainerId, repoId, prNumber)
     .first<PullRequestEventRow>();
 }
 

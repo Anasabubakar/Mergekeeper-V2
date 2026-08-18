@@ -334,6 +334,7 @@ test("validates one linked issue, persists assignment state, and sends the new-P
     { assignee_handle: "@OctoCat", assignee_github_id: 12345 },
     null,
     { id: 23 },
+    null,
     {
       ai_base_url: "https://agentrouter.org/v1",
       ai_model: "gpt-5.6-sol",
@@ -341,6 +342,7 @@ test("validates one linked issue, persists assignment state, and sends the new-P
       ai_api_key_nonce: encryptedProviderKey.nonce,
       ai_api_key_version: encryptedProviderKey.version
     },
+    null,
     reviewedPullRequestEvent()
   ]);
   const kv = createKv();
@@ -1011,6 +1013,7 @@ function reviewDatabaseResults(encryptedProviderKey) {
     { assignee_handle: "@OctoCat", assignee_github_id: 12345 },
     null,
     { id: 23 },
+    null,
     {
       ai_base_url: "https://agentrouter.org/v1",
       ai_model: "gpt-5.6-sol",
@@ -1018,6 +1021,7 @@ function reviewDatabaseResults(encryptedProviderKey) {
       ai_api_key_nonce: encryptedProviderKey.nonce,
       ai_api_key_version: encryptedProviderKey.version
     },
+    null,
     { id: 23 }
   ];
 }

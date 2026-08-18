@@ -6,8 +6,11 @@ import {
   claimPullRequestDecision,
   completePullRequestDecision,
   deactivateInstallationRepositories,
+  findIssueControl,
   findIssueAssignment,
+  findPullRequestControl,
   findPullRequestEvent,
+  findPullRequestEventByNumber,
   findPullRequestEventByHeadSha,
   findRepositoryByFullName,
   listActiveRepositories,
@@ -16,6 +19,8 @@ import {
   updatePullRequestCiStatus,
   synchronizeInstallationRepositories,
   upsertIssueAssignment,
+  upsertIssueControl,
+  upsertPullRequestHold,
   upsertPullRequestEvent,
   upsertRepository
 } from "../src/db/operations.ts";
@@ -232,6 +237,64 @@ test("upserts and reads Telegram assignment memory by tenant and repo", async ()
     8765
   ]);
   assert.deepEqual(database.statements[2].bindings, [1, 4, 42]);
+});
+
+test("persists issue scope and priority controls without clearing unrelated values", async () => {
+  const control = {
+    maintainer_id: 1,
+    repo_id: 4,
+    issue_number: 42,
+    scope_note: "Only update the D1 adapter.",
+    priority: 1,
+    created_at: "2026-08-18 12:00:00",
+    updated_at: "2026-08-18 12:00:00"
+  };
+  const database = createDatabase({ firstResults: [control, control] });
+
+  assert.deepEqual(
+    await upsertIssueControl(database, 1, 4, 42, { scopeNote: control.scope_note }),
+    control
+  );
+  assert.deepEqual(await findIssueControl(database, 1, 4, 42), control);
+  assert.deepEqual(database.statements[0].bindings, [1, 4, 42, control.scope_note, null, null]);
+});
+
+test("persists PR holds and finds review state by PR number", async () => {
+  const control = {
+    maintainer_id: 1,
+    repo_id: 4,
+    pr_number: 31,
+    hold: 1,
+    created_at: "2026-08-18 12:00:00",
+    updated_at: "2026-08-18 12:00:00"
+  };
+  const event = {
+    id: 15,
+    maintainer_id: 1,
+    repo_id: 4,
+    github_pull_request_id: 777888,
+    pr_number: 31,
+    linked_issue_id: 456789,
+    linked_issue_number: 42,
+    opener_handle: "contributor",
+    opener_github_id: 8765,
+    status: "held",
+    ci_status: null,
+    scope_check_result: "pending",
+    review_summary: "Review and merge are paused by the maintainer.",
+    assignment_status: "assigned_match",
+    last_reviewed_head_sha: null,
+    last_delivery_id: "delivery-1",
+    created_at: "2026-08-18 12:00:00",
+    updated_at: "2026-08-18 12:00:00"
+  };
+  const database = createDatabase({ firstResults: [control, control, event] });
+
+  assert.deepEqual(await upsertPullRequestHold(database, 1, 4, 31, true), control);
+  assert.deepEqual(await findPullRequestControl(database, 1, 4, 31), control);
+  assert.deepEqual(await findPullRequestEventByNumber(database, 1, 4, 31), event);
+  assert.deepEqual(database.statements[0].bindings, [1, 4, 31, 1]);
+  assert.deepEqual(database.statements[3].bindings, [1, 4, 31]);
 });
 
 test("persists and reads complete PR review state within a tenant", async () => {

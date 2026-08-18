@@ -1,6 +1,7 @@
 import {
   claimPullRequestDecision,
   completePullRequestDecision,
+  findPullRequestControl,
   updatePullRequestCiStatus,
   type PullRequestEventRow,
   type RepositoryRow
@@ -26,6 +27,7 @@ export type MergeDecisionOutcome =
   | "decision_failed"
   | "draft"
   | "head_changed"
+  | "held"
   | "merged"
   | "merge_failed"
   | "not_open";
@@ -53,6 +55,16 @@ export async function evaluateMergeDecision({
   githubFetcher?: typeof fetch;
   telegramFetcher?: typeof fetch;
 }): Promise<MergeDecisionOutcome> {
+  const control = await findPullRequestControl(
+    database,
+    maintainerId,
+    repository.id,
+    pullRequest.pr_number
+  );
+  if (control?.hold === 1) {
+    return "held";
+  }
+
   const headSha = pullRequest.last_reviewed_head_sha;
 
   if (headSha === null) {
@@ -169,6 +181,23 @@ export async function evaluateMergeDecision({
 
     if (pullRequest.linked_issue_number === null) {
       throw new Error("Linked issue number is unavailable before merge");
+    }
+
+    const latestControl = await findPullRequestControl(
+      database,
+      maintainerId,
+      repository.id,
+      pullRequest.pr_number
+    );
+    if (latestControl?.hold === 1) {
+      await completePullRequestDecision(
+        database,
+        maintainerId,
+        repository.id,
+        pullRequest.github_pull_request_id,
+        "approved_held"
+      );
+      return "held";
     }
 
     await sendTelegramMessage({

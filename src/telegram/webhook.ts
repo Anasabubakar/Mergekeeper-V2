@@ -8,8 +8,14 @@ import {
 } from "../db/onboarding.ts";
 import {
   findRepositoryByFullName,
+  findRepositoryById,
+  findIssueControl,
+  findPullRequestControl,
+  findPullRequestEventByNumber,
   listActiveRepositories,
   updateRepositoryConfig,
+  upsertIssueControl,
+  upsertPullRequestHold,
   upsertIssueAssignment,
   type RepositoryRow
 } from "../db/operations.ts";
@@ -45,6 +51,7 @@ import {
   handleMcpTelegramInput,
   sendMcpOwners
 } from "./mcp-menu.ts";
+import { parseMaintainerControl, type MaintainerControl } from "./maintainer-controls.ts";
 
 const MAX_TELEGRAM_PAYLOAD_BYTES = 1024 * 1024;
 const TELEGRAM_SECRET_HEADER = "x-telegram-bot-api-secret-token";
@@ -188,6 +195,18 @@ export async function handleTelegramWebhook(
         return jsonResponse({ accepted: true, handled: mcpHandled }, 202);
       }
 
+      const controlHandled = await handleMaintainerControlCallback({
+        data: callbackData,
+        database: env.DB,
+        maintainerId: maintainer.id,
+        chatId: metadata.chatId,
+        token: env.TELEGRAM_BOT_TOKEN,
+        fetcher: dependencies.telegramFetcher
+      });
+      if (controlHandled !== null) {
+        return jsonResponse({ accepted: true, handled: controlHandled }, 202);
+      }
+
       const aiConfigured = maintainer.ai_api_key_ciphertext !== null;
       const handled = await handleRepositoryMenuCallback({
         data: callbackData,
@@ -237,6 +256,18 @@ export async function handleTelegramWebhook(
     }
 
     const assignmentInstruction = parseAssignmentInstruction(metadata.text);
+
+    const maintainerControl = parseMaintainerControl(metadata.text);
+    if (maintainerControl !== null) {
+      return handleMaintainerControl({
+        control: maintainerControl,
+        database: env.DB,
+        maintainerId: maintainer.id,
+        chatId: metadata.chatId,
+        token: env.TELEGRAM_BOT_TOKEN,
+        fetcher: dependencies.telegramFetcher
+      });
+    }
 
     if (assignmentInstruction !== null) {
       return handleAssignmentInstruction({
@@ -559,6 +590,133 @@ async function handleAssignmentInstruction({
     fetcher
   });
   return jsonResponse({ accepted: true, handled: "assignment_saved" }, 202);
+}
+
+async function handleMaintainerControl({
+  control,
+  database,
+  maintainerId,
+  chatId,
+  token,
+  fetcher
+}: {
+  control: MaintainerControl;
+  database: D1Database;
+  maintainerId: number;
+  chatId: number;
+  token: string;
+  fetcher?: typeof fetch;
+}): Promise<Response> {
+  const repository = await resolveControlRepository(database, maintainerId, control.repository);
+  if (repository === "repository_required") {
+    await sendTelegramMessage({ token, chatId, text: "Which repository? Include owner/repo in the command.", fetcher });
+    return jsonResponse({ accepted: true, handled: "control_repository_required" }, 202);
+  }
+  if (repository === "not_connected") {
+    await sendTelegramMessage({ token, chatId, text: `Repository not connected - ${control.repository ?? "no active repositories"}`, fetcher });
+    return jsonResponse({ accepted: true, handled: "control_repository_not_connected" }, 202);
+  }
+
+  if (control.kind === "scope") {
+    await upsertIssueControl(database, maintainerId, repository.id, control.issueNumber, { scopeNote: control.note });
+    await sendTelegramMessage({ token, chatId, text: `Scope note saved - ${repository.full_name} #${control.issueNumber}\n${control.note}`, fetcher });
+    return jsonResponse({ accepted: true, handled: "issue_scope_saved" }, 202);
+  }
+  if (control.kind === "prioritize") {
+    await upsertIssueControl(database, maintainerId, repository.id, control.issueNumber, { priority: true });
+    await sendTelegramMessage({ token, chatId, text: `Issue prioritized - ${repository.full_name} #${control.issueNumber}`, fetcher });
+    return jsonResponse({ accepted: true, handled: "issue_prioritized" }, 202);
+  }
+  if (control.kind === "hold" || control.kind === "release") {
+    const hold = control.kind === "hold";
+    await upsertPullRequestHold(database, maintainerId, repository.id, control.pullRequestNumber, hold);
+    await sendTelegramMessage({
+      token,
+      chatId,
+      text: `${hold ? "PR held" : "PR hold released"} - ${repository.full_name} #${control.pullRequestNumber}`,
+      replyMarkup: hold
+        ? { inline_keyboard: [[{ text: "Release hold", callback_data: `mk:control:release:${repository.id}:${control.pullRequestNumber}` }]] }
+        : undefined,
+      fetcher
+    });
+    return jsonResponse({ accepted: true, handled: hold ? "pull_request_held" : "pull_request_hold_released" }, 202);
+  }
+
+  const event = await findPullRequestEventByNumber(database, maintainerId, repository.id, control.pullRequestNumber);
+  const prControl = await findPullRequestControl(database, maintainerId, repository.id, control.pullRequestNumber);
+  const issueControl = event?.linked_issue_number === null || event?.linked_issue_number === undefined
+    ? null
+    : await findIssueControl(database, maintainerId, repository.id, event.linked_issue_number);
+  await sendTelegramMessage({
+    token,
+    chatId,
+    text: formatControlStatus(
+      repository.full_name,
+      control.pullRequestNumber,
+      event,
+      prControl?.hold === 1,
+      issueControl?.priority === 1
+    ),
+    fetcher
+  });
+  return jsonResponse({ accepted: true, handled: "pull_request_status_shown" }, 202);
+}
+
+async function handleMaintainerControlCallback({
+  data,
+  database,
+  maintainerId,
+  chatId,
+  token,
+  fetcher
+}: {
+  data: string;
+  database: D1Database;
+  maintainerId: number;
+  chatId: number;
+  token: string;
+  fetcher?: typeof fetch;
+}): Promise<string | null> {
+  const match = /^mk:control:release:([1-9][0-9]*):([1-9][0-9]*)$/.exec(data);
+  if (match === null) return null;
+  const repository = await findRepositoryById(database, maintainerId, Number(match[1]));
+  if (repository === null || repository.active !== 1) return "control_repository_not_connected";
+  const prNumber = Number(match[2]);
+  await upsertPullRequestHold(database, maintainerId, repository.id, prNumber, false);
+  await sendTelegramMessage({ token, chatId, text: `PR hold released - ${repository.full_name} #${prNumber}`, fetcher });
+  return "pull_request_hold_released";
+}
+
+async function resolveControlRepository(
+  database: D1Database,
+  maintainerId: number,
+  reference: string | null
+): Promise<RepositoryRow | "repository_required" | "not_connected"> {
+  if (reference !== null) {
+    const repository = await findRepositoryByFullName(database, maintainerId, reference);
+    return repository !== null && repository.active === 1 ? repository : "not_connected";
+  }
+  const repositories = await listActiveRepositories(database, maintainerId);
+  return repositories.length === 1 ? repositories[0] : repositories.length === 0 ? "not_connected" : "repository_required";
+}
+
+function formatControlStatus(
+  fullName: string,
+  prNumber: number,
+  event: import("../db/operations.ts").PullRequestEventRow | null,
+  held: boolean,
+  prioritized: boolean
+): string {
+  if (event === null) return `Status - ${fullName} #${prNumber}\nNo review state recorded yet.\nHold: ${held ? "on" : "off"}`;
+  return [
+    `Status - ${fullName} #${prNumber}`,
+    `Issue: ${event.linked_issue_number === null ? "none" : `#${event.linked_issue_number}`}`,
+    `State: ${event.status}`,
+    `CI: ${event.ci_status ?? "unknown"}`,
+    `Review: ${event.review_summary ?? "none"}`,
+    `Priority: ${prioritized ? "high" : "normal"}`,
+    `Hold: ${held ? "on" : "off"}`
+  ].join("\n");
 }
 
 async function resolveAssignmentRepository(

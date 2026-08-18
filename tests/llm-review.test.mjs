@@ -13,6 +13,7 @@ const input = {
   repository: "example-org/example-repo",
   reviewStrictness: "strict",
   customGuidance: "Require regression tests.",
+  issueScopeNote: "Limit the change to durable review state.",
   conventions: ["Tests accompany behavior changes."],
   issue: {
     number: 42,

@@ -462,6 +462,106 @@ test("stores a repository-qualified assignment instruction", async () => {
   );
 });
 
+test("stores an issue scope note and exposes it through the review control state", async () => {
+  const repository = repositoryRow();
+  const control = {
+    maintainer_id: 7,
+    repo_id: 19,
+    issue_number: 42,
+    scope_note: "Only change the payroll adapter.",
+    priority: 0,
+    created_at: "2026-08-18 12:00:00",
+    updated_at: "2026-08-18 12:00:00"
+  };
+  const messages = [];
+  const database = createDatabase({ firstResults: [rootMaintainer, repository, control] });
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "example-org/example-repo issue #42 scope: Only change the payroll adapter.")),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.deepEqual(await response.json(), { accepted: true, handled: "issue_scope_saved" });
+  assert.match(messages[0].text, /Scope note saved/);
+  assert.equal(database.statements.some((statement) => statement.sql.includes("INSERT INTO issue_controls")), true);
+});
+
+test("holds a PR and provides a clickable release control", async () => {
+  const repository = repositoryRow();
+  const control = {
+    maintainer_id: 7,
+    repo_id: 19,
+    pr_number: 73,
+    hold: 1,
+    created_at: "2026-08-18 12:00:00",
+    updated_at: "2026-08-18 12:00:00"
+  };
+  const messages = [];
+  const database = createDatabase({ firstResults: [rootMaintainer, repository, control] });
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "example-org/example-repo hold PR #73")),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.deepEqual(await response.json(), { accepted: true, handled: "pull_request_held" });
+  assert.equal(messages[0].reply_markup.inline_keyboard[0][0].callback_data, "mk:control:release:19:73");
+});
+
+test("releases a PR hold from the clickable Telegram control", async () => {
+  const repository = repositoryRow();
+  const control = { ...repository, hold: 0 };
+  const messages = [];
+  const database = createDatabase({ firstResults: [rootMaintainer, repository, control] });
+  const response = await handleTelegramWebhook(
+    createRequest(createCallbackUpdate(6276900263, "mk:control:release:19:73")),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.deepEqual(await response.json(), { accepted: true, handled: "pull_request_hold_released" });
+  assert.equal(messages[0].method, "answerCallbackQuery");
+  assert.match(messages[1].text, /PR hold released/);
+});
+
+test("shows current PR status, linked issue, priority, and hold state", async () => {
+  const repository = repositoryRow();
+  const event = {
+    id: 15,
+    maintainer_id: 7,
+    repo_id: 19,
+    github_pull_request_id: 777888,
+    pr_number: 73,
+    linked_issue_id: 456789,
+    linked_issue_number: 42,
+    opener_handle: "contributor",
+    opener_github_id: 8765,
+    status: "awaiting_ci",
+    ci_status: "passing",
+    scope_check_result: "in_scope",
+    review_summary: "Clean review.",
+    assignment_status: "assigned_match",
+    last_reviewed_head_sha: "abc123",
+    last_delivery_id: "delivery-1",
+    created_at: "2026-08-18 12:00:00",
+    updated_at: "2026-08-18 12:00:00"
+  };
+  const prControl = { maintainer_id: 7, repo_id: 19, pr_number: 73, hold: 1 };
+  const issueControl = { maintainer_id: 7, repo_id: 19, issue_number: 42, priority: 1, scope_note: "scope", created_at: "", updated_at: "" };
+  const messages = [];
+  const database = createDatabase({ firstResults: [rootMaintainer, repository, event, prControl, issueControl] });
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "example-org/example-repo status PR #73")),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.deepEqual(await response.json(), { accepted: true, handled: "pull_request_status_shown" });
+  assert.match(messages[0].text, /State: awaiting_ci/);
+  assert.match(messages[0].text, /Priority: high/);
+  assert.match(messages[0].text, /Hold: on/);
+});
+
 test("uses the only active repository when an assignment omits owner/repo", async () => {
   const repository = repositoryRow();
   const database = createDatabase({
