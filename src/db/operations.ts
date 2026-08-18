@@ -909,6 +909,46 @@ export async function addAgentMemory(
   return result.meta.last_row_id;
 }
 
+export async function upsertAgentMemory(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  input: AgentMemoryInput & { sourceRef: string }
+): Promise<void> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertNonEmpty(input.memoryKind, "Memory kind");
+  assertNonEmpty(input.content, "Memory content");
+  assertNonEmpty(input.source, "Memory source");
+  assertNonEmpty(input.sourceRef, "Memory source reference");
+  assertOptionalString(input.embeddingRef, "Memory embedding reference");
+
+  await database
+    .prepare(
+      `INSERT INTO agent_memory (
+         maintainer_id, repo_id, memory_kind, content, source, source_ref, embedding_ref
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (maintainer_id, repo_id, memory_kind, source_ref)
+       WHERE source_ref IS NOT NULL
+       DO UPDATE SET
+         content = excluded.content,
+         source = excluded.source,
+         embedding_ref = excluded.embedding_ref,
+         updated_at = CURRENT_TIMESTAMP`
+    )
+    .bind(
+      maintainerId,
+      repoId,
+      input.memoryKind,
+      input.content,
+      input.source,
+      input.sourceRef,
+      input.embeddingRef ?? null
+    )
+    .run();
+}
+
 export async function listAgentMemory(
   database: D1Database,
   maintainerId: number,

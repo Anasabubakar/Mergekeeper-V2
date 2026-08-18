@@ -20,6 +20,7 @@ import {
   synchronizeInstallationRepositories,
   upsertIssueAssignment,
   upsertIssueControl,
+  upsertAgentMemory,
   upsertPullRequestHold,
   upsertPullRequestEvent,
   upsertRepository
@@ -435,6 +436,29 @@ test("adds and lists durable repository memory", async () => {
   );
   assert.deepEqual(await listAgentMemory(database, 1, 4, "convention", 25), memories);
   assert.deepEqual(database.statements[1].bindings, [1, 4, "convention", 25]);
+});
+
+test("updates self-changing memory by its stable source identity", async () => {
+  const database = createDatabase();
+
+  await upsertAgentMemory(database, 1, 4, {
+    memoryKind: "scope_note",
+    content: "Issue #42 scope changed.",
+    source: "telegram",
+    sourceRef: "scope:example/repo#42"
+  });
+
+  assert.deepEqual(database.statements[0].bindings, [
+    1,
+    4,
+    "scope_note",
+    "Issue #42 scope changed.",
+    "telegram",
+    "scope:example/repo#42",
+    null
+  ]);
+  assert.match(database.statements[0].sql, /ON CONFLICT/);
+  assert.match(database.statements[0].sql, /updated_at = CURRENT_TIMESTAMP/);
 });
 
 test("rejects unbounded memory reads", async () => {

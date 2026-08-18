@@ -12,6 +12,7 @@ import {
   findIssueControl,
   findPullRequestControl,
   findPullRequestEventByNumber,
+  upsertAgentMemory,
   listActiveRepositories,
   updateRepositoryConfig,
   upsertIssueControl,
@@ -580,6 +581,12 @@ async function handleAssignmentInstruction({
     issueNumber: instruction.issueNumber,
     assigneeHandle: instruction.assigneeHandle
   });
+  await upsertAgentMemory(database, maintainerId, repository.id, {
+    memoryKind: "assignment",
+    content: `Issue #${instruction.issueNumber} is assigned to @${instruction.assigneeHandle}.`,
+    source: "telegram",
+    sourceRef: `assignment:${repository.full_name}#${instruction.issueNumber}`
+  });
   await sendTelegramMessage({
     token,
     chatId,
@@ -619,17 +626,35 @@ async function handleMaintainerControl({
 
   if (control.kind === "scope") {
     await upsertIssueControl(database, maintainerId, repository.id, control.issueNumber, { scopeNote: control.note });
+    await upsertAgentMemory(database, maintainerId, repository.id, {
+      memoryKind: "scope_note",
+      content: `Issue #${control.issueNumber} maintainer scope note: ${control.note}`,
+      source: "telegram",
+      sourceRef: `scope:${repository.full_name}#${control.issueNumber}`
+    });
     await sendTelegramMessage({ token, chatId, text: `Scope note saved - ${repository.full_name} #${control.issueNumber}\n${control.note}`, fetcher });
     return jsonResponse({ accepted: true, handled: "issue_scope_saved" }, 202);
   }
   if (control.kind === "prioritize") {
     await upsertIssueControl(database, maintainerId, repository.id, control.issueNumber, { priority: true });
+    await upsertAgentMemory(database, maintainerId, repository.id, {
+      memoryKind: "priority",
+      content: `Issue #${control.issueNumber} is prioritized by the maintainer.`,
+      source: "telegram",
+      sourceRef: `priority:${repository.full_name}#${control.issueNumber}`
+    });
     await sendTelegramMessage({ token, chatId, text: `Issue prioritized - ${repository.full_name} #${control.issueNumber}`, fetcher });
     return jsonResponse({ accepted: true, handled: "issue_prioritized" }, 202);
   }
   if (control.kind === "hold" || control.kind === "release") {
     const hold = control.kind === "hold";
     await upsertPullRequestHold(database, maintainerId, repository.id, control.pullRequestNumber, hold);
+    await upsertAgentMemory(database, maintainerId, repository.id, {
+      memoryKind: "pull_request_control",
+      content: `Pull request #${control.pullRequestNumber} ${hold ? "was placed on hold" : "had its hold released"} by the maintainer.`,
+      source: "telegram",
+      sourceRef: `hold:${repository.full_name}#${control.pullRequestNumber}`
+    });
     await sendTelegramMessage({
       token,
       chatId,
@@ -683,6 +708,12 @@ async function handleMaintainerControlCallback({
   if (repository === null || repository.active !== 1) return "control_repository_not_connected";
   const prNumber = Number(match[2]);
   await upsertPullRequestHold(database, maintainerId, repository.id, prNumber, false);
+  await upsertAgentMemory(database, maintainerId, repository.id, {
+    memoryKind: "pull_request_control",
+    content: `Pull request #${prNumber} had its hold released by the maintainer.`,
+    source: "telegram",
+    sourceRef: `hold:${repository.full_name}#${prNumber}`
+  });
   await sendTelegramMessage({ token, chatId, text: `PR hold released - ${repository.full_name} #${prNumber}`, fetcher });
   return "pull_request_hold_released";
 }

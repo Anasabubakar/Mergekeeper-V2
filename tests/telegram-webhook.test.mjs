@@ -484,6 +484,7 @@ test("stores an issue scope note and exposes it through the review control state
   assert.deepEqual(await response.json(), { accepted: true, handled: "issue_scope_saved" });
   assert.match(messages[0].text, /Scope note saved/);
   assert.equal(database.statements.some((statement) => statement.sql.includes("INSERT INTO issue_controls")), true);
+  assert.equal(database.statements.some((statement) => statement.sql.includes("INSERT INTO agent_memory")), true);
 });
 
 test("holds a PR and provides a clickable release control", async () => {
@@ -506,6 +507,7 @@ test("holds a PR and provides a clickable release control", async () => {
 
   assert.deepEqual(await response.json(), { accepted: true, handled: "pull_request_held" });
   assert.equal(messages[0].reply_markup.inline_keyboard[0][0].callback_data, "mk:control:release:19:73");
+  assert.equal(database.statements.some((statement) => statement.sql.includes("INSERT INTO agent_memory")), true);
 });
 
 test("releases a PR hold from the clickable Telegram control", async () => {
@@ -522,6 +524,7 @@ test("releases a PR hold from the clickable Telegram control", async () => {
   assert.deepEqual(await response.json(), { accepted: true, handled: "pull_request_hold_released" });
   assert.equal(messages[0].method, "answerCallbackQuery");
   assert.match(messages[1].text, /PR hold released/);
+  assert.equal(database.statements.some((statement) => statement.sql.includes("INSERT INTO agent_memory")), true);
 });
 
 test("shows current PR status, linked issue, priority, and hold state", async () => {
@@ -1080,7 +1083,7 @@ function createDatabase({ firstResults = [], allResults = [], batchResults = [] 
           return firstResults.shift() ?? null;
         },
         async run() {
-          return result({ changes: 1 });
+          return result({ changes: 1, lastRowId: 1 });
         },
         async all() {
           return allResults.shift() ?? result();
@@ -1152,14 +1155,14 @@ function maintainer(id, telegramUserId) {
   };
 }
 
-function result({ changes = 0, results = [] } = {}) {
+function result({ changes = 0, results = [], lastRowId = 0 } = {}) {
   return {
     success: true,
     results,
     meta: {
       changes,
       duration: 0,
-      last_row_id: 0,
+      last_row_id: lastRowId,
       changed_db: changes > 0,
       rows_read: results.length,
       rows_written: changes,
