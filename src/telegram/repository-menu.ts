@@ -38,6 +38,7 @@ export async function sendTelegramHelp({
       "/repo - Repository settings",
       "/status - Connection status",
       "/ai - AI provider settings",
+      "/mcp - MCP server settings",
       "/connect - Connect a GitHub installation",
       "/help - Show this guide"
     ].join("\n"),
@@ -45,6 +46,7 @@ export async function sendTelegramHelp({
       inline_keyboard: [
         [{ text: "Repository settings", callback_data: `${CALLBACK_PREFIX}owners` }],
         [{ text: "AI provider", callback_data: `${CALLBACK_PREFIX}ai:show` }],
+        [{ text: "MCP servers", callback_data: "mk:mcp:owners" }],
         [{ text: "Status", callback_data: `${CALLBACK_PREFIX}status` }]
       ]
     },

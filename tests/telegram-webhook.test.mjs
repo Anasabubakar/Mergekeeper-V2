@@ -57,6 +57,7 @@ test("shows a command guide for /start", async () => {
   assert.deepEqual(await response.json(), { accepted: true, handled: "start" });
   assert.match(messages[0].text, /MergeKeeper commands/);
   assert.match(messages[0].text, /\/repo - Repository settings/);
+  assert.match(messages[0].text, /\/mcp - MCP server settings/);
   assert.equal(
     messages[0].reply_markup.inline_keyboard[1][0].callback_data,
     "mk:ai:show"

@@ -40,6 +40,11 @@ import {
   parseRepositoryCommand,
   type RepositoryCommand
 } from "./repository-command.ts";
+import {
+  handleMcpTelegramCallback,
+  handleMcpTelegramInput,
+  sendMcpOwners
+} from "./mcp-menu.ts";
 
 const MAX_TELEGRAM_PAYLOAD_BYTES = 1024 * 1024;
 const TELEGRAM_SECRET_HEADER = "x-telegram-bot-api-secret-token";
@@ -58,6 +63,7 @@ type TelegramWebhookEnv = Pick<
   | "TELEGRAM_BOT_USERNAME"
   | "TELEGRAM_MAINTAINER_ID"
   | "TELEGRAM_WEBHOOK_SECRET"
+  | "REPOSITORY_AGENT"
 >;
 
 export interface TelegramWebhookDependencies {
@@ -164,6 +170,24 @@ export async function handleTelegramWebhook(
         return jsonResponse({ accepted: true, handled: aiHandled }, 202);
       }
 
+      const mcpHandled = await handleMcpTelegramCallback({
+        data: callbackData,
+        messageId: metadata.messageId,
+        context: {
+          database: env.DB,
+          maintainerId: maintainer.id,
+          chatId: metadata.chatId,
+          token: env.TELEGRAM_BOT_TOKEN,
+          callbackHost: new URL(request.url).origin,
+          repositoryAgentNamespace: env.REPOSITORY_AGENT,
+          fetcher: dependencies.telegramFetcher
+        }
+      });
+
+      if (mcpHandled !== null) {
+        return jsonResponse({ accepted: true, handled: mcpHandled }, 202);
+      }
+
       const aiConfigured = maintainer.ai_api_key_ciphertext !== null;
       const handled = await handleRepositoryMenuCallback({
         data: callbackData,
@@ -197,6 +221,19 @@ export async function handleTelegramWebhook(
         fetcher: dependencies.telegramFetcher
       });
       return jsonResponse({ accepted: true, handled: "status" }, 202);
+    }
+
+    if (command?.name === "mcp") {
+      await sendMcpOwners({
+        database: env.DB,
+        maintainerId: maintainer.id,
+        chatId: metadata.chatId,
+        token: env.TELEGRAM_BOT_TOKEN,
+        callbackHost: new URL(request.url).origin,
+        repositoryAgentNamespace: env.REPOSITORY_AGENT,
+        fetcher: dependencies.telegramFetcher
+      });
+      return jsonResponse({ accepted: true, handled: "mcp_menu_shown" }, 202);
     }
 
     const assignmentInstruction = parseAssignmentInstruction(metadata.text);
@@ -257,6 +294,23 @@ export async function handleTelegramWebhook(
       const inputSession = await getTelegramInputSession(env.DB, maintainer.id);
 
       if (inputSession !== null) {
+        if (inputSession.inputKind === "remote_mcp_url") {
+          const mcpResult = await handleMcpTelegramInput({
+            text: metadata.text,
+            session: inputSession,
+            context: {
+              database: env.DB,
+              maintainerId: maintainer.id,
+              chatId: metadata.chatId,
+              token: env.TELEGRAM_BOT_TOKEN,
+              callbackHost: new URL(request.url).origin,
+              repositoryAgentNamespace: env.REPOSITORY_AGENT,
+              fetcher: dependencies.telegramFetcher
+            }
+          });
+          return jsonResponse({ accepted: true, handled: mcpResult }, 202);
+        }
+
         const repository = await findRepositoryByFullName(
           env.DB,
           maintainer.id,
