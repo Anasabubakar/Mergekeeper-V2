@@ -3,6 +3,7 @@ import { handleGitHubSetup } from "./github/setup.ts";
 import { handleTelegramWebhook } from "./telegram/webhook.ts";
 
 export { RepositoryAgent } from "./agents/repository-agent.ts";
+export type { RepositoryAgentConfig } from "./agents/repository-agent-config.ts";
 export { GitHubMcpAgent } from "./mcp/github-agent.ts";
 export { TelegramMcpAgent } from "./mcp/telegram-agent.ts";
 
