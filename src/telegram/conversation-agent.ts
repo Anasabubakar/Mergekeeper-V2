@@ -30,6 +30,13 @@ class AiConversationProviderError extends Error {
   }
 }
 
+class AiConversationResponseError extends Error {
+  constructor() {
+    super("AI conversation provider response was unsupported");
+    this.name = "AiConversationResponseError";
+  }
+}
+
 type ConversationAction =
   | { kind: "scope"; repository: string; issueNumber: number; note: string }
   | { kind: "prioritize"; repository: string; issueNumber: number }
@@ -125,6 +132,8 @@ export async function handleConversationalTelegramMessage({
       ? "The configured AI provider rejected its API key (401). No action was taken. Use /ai to reconnect the provider, then send your message again. Recommended: AgentRouter https://agentrouter.org/register?aff=LSWT"
       : error instanceof AiConversationProviderError
         ? "The configured AI provider could not process that request. No action was taken. Use /ai to check the provider settings, then try again."
+        : error instanceof AiConversationResponseError
+          ? "The configured AI provider returned an unsupported response. No action was taken. Check that the base URL is the provider API URL, then try again."
         : "I couldn’t safely process that request. No action was taken. Please try again.";
     await addTelegramConversationMessage(database, maintainerId, "assistant", reply);
     await sendTelegramMessage({ token, chatId, text: reply, fetcher });
@@ -171,39 +180,47 @@ async function runConversationAgent(
   if (JSON.stringify(payload).length > 120_000) {
     throw new Error("AI conversation input exceeded the size limit");
   }
-  const response = await httpFetcher(
-    new URL("chat/completions", provider.baseUrl.endsWith("/") ? provider.baseUrl : `${provider.baseUrl}/`),
-    {
-      method: "POST",
-      headers: {
-        accept: "application/json",
-        authorization: `Bearer ${provider.apiKey}`,
-        "content-type": "application/json",
-        "user-agent": "MergeKeeper/2"
-      },
-      body: JSON.stringify({
+  const systemPrompt = [
+    "You are MergeKeeper, a calm co-maintainer communicating with the maintainer in Telegram.",
+    "Answer naturally and concisely using only the supplied repository state, conversation, and memory.",
+    "You may propose validated actions, but never invent a repository, issue, PR, assignee, or setting.",
+    "If required context is ambiguous, ask a clarifying question and return no actions.",
+    "Merge, close, and comment actions are allowed only when the maintainer clearly requests them and supplies an unambiguous repository and PR.",
+    'Reply naturally in plain text for ordinary conversation. When an explicit action is requested, you may instead return JSON: {"reply":string,"actions":array}.',
+    'Allowed actions: scope {kind,repository,issueNumber,note}; prioritize {kind,repository,issueNumber}; hold/release_hold/status/merge/close {kind,repository,pullRequestNumber}; comment {kind,repository,pullRequestNumber,body}; assign {kind,repository,issueNumber,assigneeHandle}; configure_repository {kind,repository,mergePermission?,mergeMethod?,reviewStrictness?,customGuidance?}.',
+    "For configure_repository, include only the settings the maintainer explicitly asks to change. Use customGuidance:null only when the maintainer explicitly asks to clear guidance.",
+    "Never infer destructive intent. Questions about a PR return no merge or close action.",
+    "Actions are applied only after strict validation."
+  ].join("\n");
+  const isAgentRouterRoot = provider.baseUrl === "https://agentrouter.org";
+  const endpoint = isAgentRouterRoot
+    ? new URL("https://agentrouter.org/v1/messages")
+    : new URL("chat/completions", provider.baseUrl.endsWith("/") ? provider.baseUrl : `${provider.baseUrl}/`);
+  const requestBody = isAgentRouterRoot
+    ? {
+        model: provider.model,
+        max_tokens: 1200,
+        system: systemPrompt,
+        messages: [{ role: "user", content: JSON.stringify(payload) }]
+      }
+    : {
         model: provider.model,
         messages: [
-          {
-            role: "system",
-            content: [
-              "You are MergeKeeper, a calm co-maintainer communicating with the maintainer in Telegram.",
-              "Answer naturally and concisely using only the supplied repository state, conversation, and memory.",
-              "You may propose validated actions, but never invent a repository, issue, PR, assignee, or setting.",
-              "If required context is ambiguous, ask a clarifying question and return no actions.",
-              "Merge, close, and comment actions are allowed only when the maintainer clearly requests them and supplies an unambiguous repository and PR.",
-              'Reply naturally in plain text for ordinary conversation. When an explicit action is requested, you may instead return JSON: {"reply":string,"actions":array}.',
-              'Allowed actions: scope {kind,repository,issueNumber,note}; prioritize {kind,repository,issueNumber}; hold/release_hold/status/merge/close {kind,repository,pullRequestNumber}; comment {kind,repository,pullRequestNumber,body}; assign {kind,repository,issueNumber,assigneeHandle}; configure_repository {kind,repository,mergePermission?,mergeMethod?,reviewStrictness?,customGuidance?}.',
-              "For configure_repository, include only the settings the maintainer explicitly asks to change. Use customGuidance:null only when the maintainer explicitly asks to clear guidance.",
-              "Never infer destructive intent. Questions about a PR return no merge or close action.",
-              "Actions are applied only after strict validation."
-            ].join("\n")
-          },
+          { role: "system", content: systemPrompt },
           { role: "user", content: JSON.stringify(payload) }
         ]
-      })
-    }
-  );
+      };
+  const response = await httpFetcher(endpoint, {
+    method: "POST",
+    headers: {
+      accept: "application/json",
+      authorization: `Bearer ${provider.apiKey}`,
+      "content-type": "application/json",
+      ...(isAgentRouterRoot ? { "anthropic-version": "2023-06-01" } : {}),
+      "user-agent": "MergeKeeper/2"
+    },
+    body: JSON.stringify(requestBody)
+  });
   const body = await readJson(response);
   if (!response.ok) throw new AiConversationProviderError(response.status);
   return parseConversationResponse(body);
@@ -301,7 +318,7 @@ async function applyActions({
 
 function parseConversationResponse(value: string | null): ConversationResult {
   if (value === null || value.trim().length === 0 || value.length > MAX_REPLY_LENGTH) {
-    throw new Error("AI conversation response was malformed");
+    throw new AiConversationResponseError();
   }
 
   const parsed = parseJsonObject(value);
@@ -316,7 +333,7 @@ function validateConversationResult(value: Record<string, unknown>): Conversatio
   const reply = value?.reply;
   const rawActions = value?.actions;
   if (typeof reply !== "string" || reply.trim().length === 0 || reply.length > MAX_REPLY_LENGTH || !Array.isArray(rawActions) || rawActions.length > 5) {
-    throw new Error("AI conversation response was malformed");
+    throw new AiConversationResponseError();
   }
   const actions = rawActions.map(validateAction);
   return { reply: reply.trim(), actions };
@@ -347,7 +364,7 @@ function validateAction(value: unknown): ConversationAction {
       };
     }
   }
-  throw new Error("AI conversation action was malformed");
+  throw new AiConversationResponseError();
 }
 
 function positive(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value > 0; }
@@ -357,9 +374,11 @@ async function readJson(response: Response): Promise<string | null> {
   const body = await readBoundedBody(response, MAX_RESPONSE_BYTES);
   try {
     const parsed: unknown = JSON.parse(new TextDecoder().decode(body));
-    const choices = isRecord(parsed) && Array.isArray(parsed.choices) ? parsed.choices : [];
+    if (!isRecord(parsed)) return null;
+    const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
     const message = isRecord(choices[0]) && isRecord(choices[0].message) ? choices[0].message : null;
-    const content = message?.content;
+    const firstChoice = isRecord(choices[0]) ? choices[0] : null;
+    const content = message?.content ?? parsed.content;
     if (typeof content === "string" && content.length > 0) {
       return content;
     }
@@ -369,6 +388,19 @@ async function readJson(response: Response): Promise<string | null> {
         .map((part) => (part.type === "text" && typeof part.text === "string" ? part.text : ""))
         .join("");
       return text.length > 0 ? text : null;
+    }
+    if (typeof firstChoice?.text === "string" && firstChoice.text.length > 0) return firstChoice.text;
+    if (typeof parsed.output_text === "string" && parsed.output_text.length > 0) return parsed.output_text;
+    const candidates = Array.isArray(parsed.candidates) ? parsed.candidates : [];
+    const candidateContent = isRecord(candidates[0]) && isRecord(candidates[0].content) ? candidates[0].content : null;
+    const candidateParts = candidateContent !== null && Array.isArray(candidateContent.parts) ? candidateContent.parts : [];
+    const candidateText = candidateParts
+      .filter(isRecord)
+      .map((part) => (typeof part.text === "string" ? part.text : ""))
+      .join("");
+    if (candidateText.length > 0) return candidateText;
+    for (const key of ["response", "text"]) {
+      if (typeof parsed[key] === "string" && parsed[key].length > 0) return parsed[key];
     }
     return null;
   } catch {

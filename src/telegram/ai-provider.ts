@@ -20,7 +20,7 @@ import {
 
 export const AGENTROUTER_REFERRAL_URL = "https://agentrouter.org/register?aff=LSWT";
 
-const AGENTROUTER_BASE_URL = "https://agentrouter.org/v1";
+const AGENTROUTER_BASE_URL = "https://agentrouter.org";
 const AGENTROUTER_RECOMMENDED_MODEL = "gpt-5.6-sol";
 const AI_CALLBACK_PREFIX = "mk:ai:";
 

@@ -148,6 +148,52 @@ test("accepts text content arrays from OpenAI-compatible providers", async () =>
   assert.match(messages.at(-1).body.text, /review, explain, hold/);
 });
 
+test("uses AgentRouter root URL with its Anthropic-compatible messages endpoint", async () => {
+  const messages = [];
+  const agentRouterProvider = {
+    apiKey: "sk-agentrouter-test",
+    baseUrl: "https://agentrouter.org",
+    model: "gpt-5.6-sol"
+  };
+  const agentRouterKey = await encryptProviderApiKey(agentRouterProvider.apiKey, {
+    maintainerId: 1,
+    encryptionKey
+  });
+  const database = createDatabase({
+    firstResults: [{
+      ai_base_url: agentRouterProvider.baseUrl,
+      ai_model: agentRouterProvider.model,
+      ai_api_key_ciphertext: agentRouterKey.ciphertext,
+      ai_api_key_nonce: agentRouterKey.nonce,
+      ai_api_key_version: agentRouterKey.version
+    }, null],
+    allResults: [result({ results: [repositoryRow()] }), result({ results: [] }), result({ results: [] }), result({ results: [] })]
+  });
+
+  const handled = await handleConversationalTelegramMessage({
+    database,
+    maintainerId: 1,
+    encryptionKey,
+    text: "hello",
+    chatId: 6276900263,
+    token: "123:test",
+    fetcher: async (input, init) => {
+      const request = new Request(input, init);
+      messages.push({ url: request.url, body: await request.json() });
+      if (request.url.includes("api.telegram.org")) {
+        return Response.json({ ok: true, result: { message_id: 1 } });
+      }
+      return Response.json({ content: [{ type: "text", text: "Hello from AgentRouter." }] });
+    }
+  });
+
+  assert.equal(handled, "conversation_replied");
+  assert.equal(messages[0].url, "https://agentrouter.org/v1/messages");
+  assert.equal(messages[0].body.model, agentRouterProvider.model);
+  assert.equal(messages[0].body.messages[0].role, "user");
+  assert.match(messages.at(-1).body.text, /Hello from AgentRouter/);
+});
+
 test("applies natural-language repository configuration actions", async () => {
   const messages = [];
   const database = createDatabase({

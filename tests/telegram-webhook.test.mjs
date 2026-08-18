@@ -937,7 +937,7 @@ test("starts the recommended AgentRouter setup session", async () => {
   );
   assert.deepEqual(setupInsert.bindings, [
     1,
-    "https://agentrouter.org/v1",
+    "https://agentrouter.org",
     "gpt-5.6-sol",
     "2026-08-16T12:10:00.000Z"
   ]);
@@ -950,7 +950,7 @@ test("encrypts a pending AI key and deletes its Telegram message", async () => {
       rootMaintainer,
       {
         stage: "api_key",
-        base_url: "https://agentrouter.org/v1",
+        base_url: "https://agentrouter.org",
         model: "gpt-5.6-sol",
         expires_at: "2026-08-16T12:10:00.000Z"
       }
