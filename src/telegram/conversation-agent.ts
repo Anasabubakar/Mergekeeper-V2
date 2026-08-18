@@ -1,0 +1,267 @@
+import {
+  addTelegramConversationMessage,
+  findIssueControl,
+  findPullRequestControl,
+  findPullRequestEventByNumber,
+  listActiveRepositories,
+  listAgentMemory,
+  listRecentPullRequestStates,
+  listTelegramConversationMessages,
+  upsertAgentMemory,
+  upsertIssueAssignment,
+  upsertIssueControl,
+  upsertPullRequestHold,
+} from "../db/operations.ts";
+import { loadAiProviderConfig, type AiProviderConfig } from "../db/ai-provider.ts";
+import { sendTelegramMessage } from "./bot-api.ts";
+
+const MAX_RESPONSE_BYTES = 512 * 1024;
+const MAX_REPLY_LENGTH = 4000;
+
+type ConversationAction =
+  | { kind: "scope"; repository: string; issueNumber: number; note: string }
+  | { kind: "prioritize"; repository: string; issueNumber: number }
+  | { kind: "hold" | "release_hold"; repository: string; pullRequestNumber: number }
+  | { kind: "status"; repository: string; pullRequestNumber: number }
+  | { kind: "assign"; repository: string; issueNumber: number; assigneeHandle: string };
+
+interface ConversationResult {
+  reply: string;
+  actions: ConversationAction[];
+}
+
+export async function handleConversationalTelegramMessage({
+  database,
+  maintainerId,
+  encryptionKey,
+  text,
+  chatId,
+  token,
+  fetcher
+}: {
+  database: D1Database;
+  maintainerId: number;
+  encryptionKey?: string;
+  text: string;
+  chatId: number;
+  token: string;
+  fetcher?: typeof fetch;
+}): Promise<"conversation_replied" | "conversation_provider_missing" | "conversation_failed"> {
+  if (encryptionKey === undefined) {
+    await sendTelegramMessage({
+      token,
+      chatId,
+      text: "AI provider is not configured. Use /ai to connect one. Recommended: AgentRouter https://agentrouter.org/register?aff=LSWT",
+      fetcher
+    });
+    return "conversation_provider_missing";
+  }
+
+  const provider = await loadAiProviderConfig(database, maintainerId, encryptionKey);
+  if (provider === null) {
+    await sendTelegramMessage({
+      token,
+      chatId,
+      text: "AI provider is not configured. Use /ai to connect one. Recommended: AgentRouter https://agentrouter.org/register?aff=LSWT",
+      fetcher
+    });
+    return "conversation_provider_missing";
+  }
+
+  await addTelegramConversationMessage(database, maintainerId, "user", text);
+  try {
+    const result = await runConversationAgent(database, maintainerId, provider, fetcher);
+    const actionSummary = await applyActions(database, maintainerId, result.actions);
+    const reply = actionSummary.length === 0 ? result.reply : `${result.reply}\n\n${actionSummary.join("\n")}`;
+    await addTelegramConversationMessage(database, maintainerId, "assistant", reply);
+    await sendTelegramMessage({ token, chatId, text: reply, fetcher });
+    return "conversation_replied";
+  } catch (error) {
+    console.error(JSON.stringify({
+      log: "telegram_conversation_failed",
+      maintainerId,
+      message: error instanceof Error ? error.message : "unknown_error"
+    }));
+    const reply = "I couldn’t safely process that request. No action was taken. Please rephrase it with the repository and issue or PR number.";
+    await addTelegramConversationMessage(database, maintainerId, "assistant", reply);
+    await sendTelegramMessage({ token, chatId, text: reply, fetcher });
+    return "conversation_failed";
+  }
+}
+
+async function runConversationAgent(
+  database: D1Database,
+  maintainerId: number,
+  provider: AiProviderConfig,
+  fetcher?: typeof fetch
+): Promise<ConversationResult> {
+  const httpFetcher = fetcher ?? fetch;
+  const [repositories, conversation, pullRequests] = await Promise.all([
+    listActiveRepositories(database, maintainerId),
+    listTelegramConversationMessages(database, maintainerId, 20),
+    listRecentPullRequestStates(database, maintainerId, 50)
+  ]);
+  const memories = (
+    await Promise.all(
+      repositories.map((repository) => listAgentMemory(database, maintainerId, repository.id, undefined, 30))
+    )
+  ).flat();
+  const repositoryNames = new Map(repositories.map((repository) => [repository.id, repository.full_name]));
+  const payload = {
+    repositories: repositories.map((repository) => ({
+      fullName: repository.full_name,
+      mergePermission: repository.merge_permission === 1,
+      mergeMethod: repository.merge_method,
+      reviewStrictness: repository.review_strictness ?? "standard",
+      customGuidance: repository.custom_guidance
+    })),
+    recentPullRequests: pullRequests.map((pullRequest) => ({
+      repository: pullRequest.repository_full_name,
+      number: pullRequest.pr_number,
+      linkedIssueNumber: pullRequest.linked_issue_number,
+      opener: pullRequest.opener_handle,
+      status: pullRequest.status,
+      ci: pullRequest.ci_status,
+      scope: pullRequest.scope_check_result,
+      review: pullRequest.review_summary,
+      assignment: pullRequest.assignment_status
+    })),
+    memories: memories.map((memory) => ({ repository: repositoryNames.get(memory.repo_id) ?? null, kind: memory.memory_kind, content: memory.content })),
+    conversation: conversation.map((message) => ({ role: message.role, content: message.content }))
+  };
+  if (JSON.stringify(payload).length > 120_000) {
+    throw new Error("AI conversation input exceeded the size limit");
+  }
+  const response = await httpFetcher(
+    new URL("chat/completions", provider.baseUrl.endsWith("/") ? provider.baseUrl : `${provider.baseUrl}/`),
+    {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        authorization: `Bearer ${provider.apiKey}`,
+        "content-type": "application/json",
+        "user-agent": "MergeKeeper/2"
+      },
+      body: JSON.stringify({
+        model: provider.model,
+        messages: [
+          {
+            role: "system",
+            content: [
+              "You are MergeKeeper, a calm co-maintainer communicating with the maintainer in Telegram.",
+              "Answer naturally and concisely using only the supplied repository state, conversation, and memory.",
+              "You may propose validated actions, but never invent a repository, issue, PR, assignee, or setting.",
+              "If required context is ambiguous, ask a clarifying question and return no actions.",
+              "Never merge, close, or change GitHub state directly from this conversation agent.",
+              'Return exactly JSON: {"reply":string,"actions":array}.',
+              'Allowed actions: scope {kind,repository,issueNumber,note}; prioritize {kind,repository,issueNumber}; hold/release_hold {kind,repository,pullRequestNumber}; status {kind,repository,pullRequestNumber}; assign {kind,repository,issueNumber,assigneeHandle}.',
+              "Actions are applied only after strict validation."
+            ].join("\n")
+          },
+          { role: "user", content: JSON.stringify(payload) }
+        ]
+      })
+    }
+  );
+  const body = await readJson(response);
+  if (!response.ok) throw new Error(`AI conversation request failed with ${response.status}`);
+  return validateConversationResult(body);
+}
+
+async function applyActions(database: D1Database, maintainerId: number, actions: ConversationAction[]): Promise<string[]> {
+  const summaries: string[] = [];
+  for (const action of actions) {
+    const repositories = await listActiveRepositories(database, maintainerId);
+    const repository = repositories.find((item) => item.full_name.toLowerCase() === action.repository.toLowerCase());
+    if (repository === undefined) continue;
+    if (action.kind === "scope") {
+      await upsertIssueControl(database, maintainerId, repository.id, action.issueNumber, { scopeNote: action.note });
+      await upsertAgentMemory(database, maintainerId, repository.id, { memoryKind: "scope_note", content: `Issue #${action.issueNumber} maintainer scope note: ${action.note}`, source: "telegram_agent", sourceRef: `scope:${repository.full_name}#${action.issueNumber}` });
+      summaries.push(`Scope note saved for ${repository.full_name} #${action.issueNumber}.`);
+    } else if (action.kind === "prioritize") {
+      await upsertIssueControl(database, maintainerId, repository.id, action.issueNumber, { priority: true });
+      await upsertAgentMemory(database, maintainerId, repository.id, { memoryKind: "priority", content: `Issue #${action.issueNumber} is prioritized by the maintainer.`, source: "telegram_agent", sourceRef: `priority:${repository.full_name}#${action.issueNumber}` });
+      summaries.push(`Prioritized ${repository.full_name} issue #${action.issueNumber}.`);
+    } else if (action.kind === "hold" || action.kind === "release_hold") {
+      const hold = action.kind === "hold";
+      await upsertPullRequestHold(database, maintainerId, repository.id, action.pullRequestNumber, hold);
+      await upsertAgentMemory(database, maintainerId, repository.id, { memoryKind: "pull_request_control", content: `Pull request #${action.pullRequestNumber} ${hold ? "was placed on hold" : "had its hold released"} by the maintainer.`, source: "telegram_agent", sourceRef: `hold:${repository.full_name}#${action.pullRequestNumber}` });
+      summaries.push(`${hold ? "Held" : "Released hold on"} ${repository.full_name} PR #${action.pullRequestNumber}.`);
+    } else if (action.kind === "assign") {
+      await upsertIssueAssignment(database, maintainerId, repository.id, { issueNumber: action.issueNumber, assigneeHandle: action.assigneeHandle });
+      await upsertAgentMemory(database, maintainerId, repository.id, { memoryKind: "assignment", content: `Issue #${action.issueNumber} is assigned to @${action.assigneeHandle}.`, source: "telegram_agent", sourceRef: `assignment:${repository.full_name}#${action.issueNumber}` });
+      summaries.push(`Recorded ${repository.full_name} issue #${action.issueNumber} as assigned to @${action.assigneeHandle}.`);
+    } else {
+      const event = await findPullRequestEventByNumber(database, maintainerId, repository.id, action.pullRequestNumber);
+      const hold = (await findPullRequestControl(database, maintainerId, repository.id, action.pullRequestNumber))?.hold === 1;
+      const issueControl = event?.linked_issue_number === null || event?.linked_issue_number === undefined ? null : await findIssueControl(database, maintainerId, repository.id, event.linked_issue_number);
+      summaries.push(event === null ? `No review state is recorded for ${repository.full_name} PR #${action.pullRequestNumber}.` : `${repository.full_name} PR #${action.pullRequestNumber}: state ${event.status}, CI ${event.ci_status ?? "unknown"}, hold ${hold ? "on" : "off"}, priority ${issueControl?.priority === 1 ? "high" : "normal"}.`);
+    }
+  }
+  return summaries;
+}
+
+function validateConversationResult(value: Record<string, unknown> | null): ConversationResult {
+  const reply = value?.reply;
+  const rawActions = value?.actions;
+  if (typeof reply !== "string" || reply.trim().length === 0 || reply.length > MAX_REPLY_LENGTH || !Array.isArray(rawActions) || rawActions.length > 5) {
+    throw new Error("AI conversation response was malformed");
+  }
+  const actions = rawActions.map(validateAction);
+  return { reply: reply.trim(), actions };
+}
+
+function validateAction(value: unknown): ConversationAction {
+  if (!isRecord(value) || typeof value.kind !== "string" || typeof value.repository !== "string" || value.repository.length === 0) throw new Error("AI conversation action was malformed");
+  if (value.kind === "scope" && positive(value.issueNumber) && typeof value.note === "string" && value.note.length > 0 && value.note.length <= 3000) return { kind: "scope", repository: value.repository, issueNumber: value.issueNumber, note: value.note.trim() };
+  if (value.kind === "prioritize" && positive(value.issueNumber)) return { kind: "prioritize", repository: value.repository, issueNumber: value.issueNumber };
+  if ((value.kind === "hold" || value.kind === "release_hold" || value.kind === "status") && positive(value.pullRequestNumber)) return { kind: value.kind, repository: value.repository, pullRequestNumber: value.pullRequestNumber };
+  if (value.kind === "assign" && positive(value.issueNumber) && typeof value.assigneeHandle === "string" && /^@?[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(value.assigneeHandle)) return { kind: "assign", repository: value.repository, issueNumber: value.issueNumber, assigneeHandle: value.assigneeHandle.replace(/^@/, "") };
+  throw new Error("AI conversation action was malformed");
+}
+
+function positive(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value > 0; }
+function isRecord(value: unknown): value is Record<string, any> { return typeof value === "object" && value !== null && !Array.isArray(value); }
+
+async function readJson(response: Response): Promise<Record<string, unknown> | null> {
+  const body = await readBoundedBody(response, MAX_RESPONSE_BYTES);
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(body));
+    const choices = isRecord(parsed) && Array.isArray(parsed.choices) ? parsed.choices : [];
+    const message = isRecord(choices[0]) && isRecord(choices[0].message) ? choices[0].message : null;
+    const content = message?.content;
+    const object = typeof content === "string" ? JSON.parse(content) : null;
+    return isRecord(object) ? object : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readBoundedBody(response: Response, limit: number): Promise<ArrayBuffer> {
+  const declaredLength = response.headers.get("content-length");
+  if (declaredLength !== null && Number.parseInt(declaredLength, 10) > limit) {
+    await response.body?.cancel();
+    throw new Error("AI conversation response exceeded the size limit");
+  }
+  if (response.body === null) return new ArrayBuffer(0);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    total += chunk.value.byteLength;
+    if (total > limit) {
+      await reader.cancel();
+      throw new Error("AI conversation response exceeded the size limit");
+    }
+    chunks.push(chunk.value);
+  }
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return body.buffer;
+}

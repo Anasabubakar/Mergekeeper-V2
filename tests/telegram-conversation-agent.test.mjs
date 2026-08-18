@@ -1,0 +1,173 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { handleConversationalTelegramMessage } from "../src/telegram/conversation-agent.ts";
+import { encryptProviderApiKey } from "../src/ai/provider-credentials.ts";
+
+const provider = {
+  apiKey: "sk-conversation-test",
+  baseUrl: "https://agentrouter.org/v1",
+  model: "gpt-5.6-sol"
+};
+const encryptionKey = Buffer.from("a".repeat(32)).toString("base64url");
+const encryptedProviderKey = await encryptProviderApiKey(provider.apiKey, {
+  maintainerId: 1,
+  encryptionKey
+});
+
+test("answers a natural-language maintainer request and applies a validated hold action", async () => {
+  const messages = [];
+  const database = createDatabase({
+    firstResults: [
+      providerRow(),
+      null,
+      { id: 7, maintainer_id: 1, role: "user", content: "Please hold PR 73.", created_at: "2026-08-18" },
+      { id: 8, maintainer_id: 1, role: "assistant", content: "Already done.", created_at: "2026-08-18" },
+      { hold: 1 }
+    ],
+    allResults: [
+      result({ results: [repositoryRow()] }),
+      result({ results: [
+        { id: 7, maintainer_id: 1, role: "user", content: "Please hold PR 73.", created_at: "2026-08-18" },
+        { id: 8, maintainer_id: 1, role: "assistant", content: "Already done.", created_at: "2026-08-18" }
+      ] }),
+      result({ results: [] }),
+      result({ results: [] }),
+      result({ results: [repositoryRow()] }),
+      result({ results: [] })
+    ]
+  });
+
+  const handled = await handleConversationalTelegramMessage({
+    database,
+    maintainerId: 1,
+    encryptionKey,
+    text: "Please hold PR 73 for now.",
+    chatId: 6276900263,
+    token: "123:test",
+    fetcher: async (input, init) => {
+      const request = new Request(input, init);
+      messages.push({ url: request.url, body: await request.json() });
+      if (request.url.includes("api.telegram.org")) {
+        return Response.json({ ok: true, result: { message_id: 1 } });
+      }
+      return Response.json({
+        choices: [{ message: { content: JSON.stringify({
+          reply: "I’ll hold it while you review the scope.",
+          actions: [{ kind: "hold", repository: "example-org/example-repo", pullRequestNumber: 73 }]
+        }) } }]
+      });
+    }
+  });
+
+  assert.equal(handled, "conversation_replied");
+  assert.equal(messages[0].body.model, provider.model);
+  assert.equal(messages.at(-1).body.chat_id, 6276900263);
+  assert.equal(database.statements.some((statement) => statement.sql.includes("INSERT INTO pull_request_controls")), true);
+  assert.equal(database.statements.some((statement) => statement.sql.includes("INSERT INTO telegram_conversations")), true);
+});
+
+test("does not call an LLM when the maintainer has no provider", async () => {
+  let calls = 0;
+  const database = createDatabase({ firstResults: [null] });
+  const handled = await handleConversationalTelegramMessage({
+    database,
+    maintainerId: 1,
+    encryptionKey,
+    text: "What is happening with the repository?",
+    chatId: 6276900263,
+    token: "123:test",
+    fetcher: async () => {
+      calls += 1;
+      return Response.json({ ok: true, result: { message_id: 1 } });
+    }
+  });
+
+  assert.equal(handled, "conversation_provider_missing");
+  assert.equal(calls, 1);
+});
+
+test("fails closed on an invalid model action", async () => {
+  const database = createDatabase({
+    firstResults: [providerRow()],
+    allResults: [result({ results: [repositoryRow()] }), result({ results: [] })]
+  });
+
+  const handled = await handleConversationalTelegramMessage({
+      database,
+      maintainerId: 1,
+      encryptionKey,
+      text: "Do something unsafe.",
+      chatId: 6276900263,
+      token: "123:test",
+      fetcher: async (input, init) => {
+        const request = new Request(input, init);
+        if (request.url.includes("api.telegram.org")) return Response.json({ ok: true, result: { message_id: 1 } });
+        return Response.json({ choices: [{ message: { content: JSON.stringify({ reply: "Done", actions: [{ kind: "merge", repository: "example-org/example-repo", pullRequestNumber: 73 }] }) } }] });
+      }
+    });
+  assert.equal(handled, "conversation_failed");
+  assert.equal(database.statements.some((statement) => statement.sql.includes("pull_request_controls")), false);
+});
+
+function providerRow() {
+  return {
+    ai_base_url: provider.baseUrl,
+    ai_model: provider.model,
+    ai_api_key_ciphertext: encryptedProviderKey.ciphertext,
+    ai_api_key_nonce: encryptedProviderKey.nonce,
+    ai_api_key_version: encryptedProviderKey.version
+  };
+}
+
+function repositoryRow() {
+  return {
+    id: 19,
+    maintainer_id: 1,
+    github_repository_id: 987654,
+    github_installation_id: 222333444,
+    owner: "example-org",
+    name: "example-repo",
+    full_name: "example-org/example-repo",
+    merge_permission: 0,
+    merge_method: "squash",
+    review_strictness: "standard",
+    custom_guidance: null,
+    connected_mcp_json: "[]",
+    active: 1,
+    created_at: "2026-08-18",
+    updated_at: "2026-08-18"
+  };
+}
+
+function createDatabase({ firstResults = [], allResults = [] } = {}) {
+  const database = {
+    statements: [],
+    prepare(sql) {
+      const statement = {
+        sql,
+        bindings: [],
+        bind(...bindings) {
+          this.bindings = bindings;
+          return this;
+        },
+        async first() {
+          return firstResults.shift() ?? null;
+        },
+        async all() {
+          return allResults.shift() ?? result();
+        },
+        async run() {
+          return result({ changes: 1, lastRowId: 1 });
+        }
+      };
+      database.statements.push(statement);
+      return statement;
+    }
+  };
+  return database;
+}
+
+function result({ changes = 0, results = [], lastRowId = 0 } = {}) {
+  return { results, meta: { changes, last_row_id: lastRowId } };
+}

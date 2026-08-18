@@ -139,6 +139,109 @@ export interface PullRequestControlRow {
   updated_at: string;
 }
 
+export interface TelegramConversationRow {
+  id: number;
+  maintainer_id: number;
+  role: "user" | "assistant";
+  content: string;
+  created_at: string;
+}
+
+export interface RecentPullRequestState extends PullRequestEventRow {
+  repository_full_name: string;
+}
+
+export async function addTelegramConversationMessage(
+  database: D1Database,
+  maintainerId: number,
+  role: "user" | "assistant",
+  content: string
+): Promise<void> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  if (role !== "user" && role !== "assistant") {
+    throw new TypeError("Conversation role must be user or assistant");
+  }
+  assertNonEmpty(content, "Conversation content");
+  if (content.length > 12000) {
+    throw new TypeError("Conversation content is too long");
+  }
+
+  await database
+    .prepare(
+      `INSERT INTO telegram_conversations (maintainer_id, role, content)
+       VALUES (?, ?, ?)`
+    )
+    .bind(maintainerId, role, content)
+    .run();
+
+  await database
+    .prepare(
+      `DELETE FROM telegram_conversations
+       WHERE maintainer_id = ?
+         AND id NOT IN (
+           SELECT id FROM telegram_conversations
+           WHERE maintainer_id = ?
+           ORDER BY created_at DESC, id DESC
+           LIMIT 100
+         )`
+    )
+    .bind(maintainerId, maintainerId)
+    .run();
+}
+
+export async function listTelegramConversationMessages(
+  database: D1Database,
+  maintainerId: number,
+  limit = 20
+): Promise<TelegramConversationRow[]> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  if (!Number.isSafeInteger(limit) || limit <= 0 || limit > 100) {
+    throw new TypeError("Conversation limit must be an integer between 1 and 100");
+  }
+
+  const result = await database
+    .prepare(
+      `SELECT id, maintainer_id, role, content, created_at
+       FROM telegram_conversations
+       WHERE maintainer_id = ?
+       ORDER BY created_at DESC, id DESC
+       LIMIT ?`
+    )
+    .bind(maintainerId, limit)
+    .all<TelegramConversationRow>();
+
+  return result.results.reverse();
+}
+
+export async function listRecentPullRequestStates(
+  database: D1Database,
+  maintainerId: number,
+  limit = 50
+): Promise<RecentPullRequestState[]> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  if (!Number.isSafeInteger(limit) || limit <= 0 || limit > 100) {
+    throw new TypeError("Pull request state limit must be an integer between 1 and 100");
+  }
+
+  const result = await database
+    .prepare(
+      `SELECT p.id, p.maintainer_id, p.repo_id, p.github_pull_request_id, p.pr_number,
+              p.linked_issue_id, p.linked_issue_number, p.opener_handle, p.opener_github_id,
+              p.status, p.ci_status, p.scope_check_result, p.review_summary,
+              p.assignment_status, p.last_reviewed_head_sha, p.last_delivery_id,
+              p.created_at, p.updated_at, r.full_name AS repository_full_name
+       FROM pr_events p
+       JOIN repos r ON r.id = p.repo_id AND r.maintainer_id = p.maintainer_id
+       WHERE p.maintainer_id = ?
+       ORDER BY p.updated_at DESC, p.id DESC
+       LIMIT ?`
+    )
+    .bind(maintainerId, limit)
+    .all<RecentPullRequestState>();
+
+  return result.results;
+}
+
 export async function upsertIssueControl(
   database: D1Database,
   maintainerId: number,

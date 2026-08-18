@@ -53,6 +53,7 @@ import {
   sendMcpOwners
 } from "./mcp-menu.ts";
 import { parseMaintainerControl, type MaintainerControl } from "./maintainer-controls.ts";
+import { handleConversationalTelegramMessage } from "./conversation-agent.ts";
 
 const MAX_TELEGRAM_PAYLOAD_BYTES = 1024 * 1024;
 const TELEGRAM_SECRET_HEADER = "x-telegram-bot-api-secret-token";
@@ -373,6 +374,19 @@ export async function handleTelegramWebhook(
 
         await clearTelegramInputSession(env.DB, maintainer.id);
       }
+    }
+
+    if (command === null && metadata.text !== null) {
+      const handled = await handleConversationalTelegramMessage({
+        database: env.DB,
+        maintainerId: maintainer.id,
+        encryptionKey: env.AI_CONFIG_ENCRYPTION_KEY,
+        text: metadata.text,
+        chatId: metadata.chatId,
+        token: env.TELEGRAM_BOT_TOKEN,
+        fetcher: dependencies.telegramFetcher
+      });
+      return jsonResponse({ accepted: true, handled }, 202);
     }
 
     if (command?.name === "invite") {
