@@ -23,6 +23,20 @@
     "enabled": true,
     "head_sampling_rate": 1
   },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "REPOSITORY_AGENT",
+        "class_name": "RepositoryAgent"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["RepositoryAgent"]
+    }
+  ],
   "d1_databases": [
     {
       "binding": "DB",

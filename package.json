@@ -16,5 +16,10 @@
     "@types/node": "^24.13.3",
     "typescript": "^7.0.2",
     "wrangler": "^4.123.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.0.0",
+    "agents": "^0.20.1",
+    "zod": "^4.4.3"
   }
 }

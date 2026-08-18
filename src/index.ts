@@ -2,6 +2,8 @@ import { handleGitHubWebhook } from "./github/webhook.ts";
 import { handleGitHubSetup } from "./github/setup.ts";
 import { handleTelegramWebhook } from "./telegram/webhook.ts";
 
+export { RepositoryAgent } from "./agents/repository-agent.ts";
+
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
   "cache-control": "no-store"
