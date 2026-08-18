@@ -3,6 +3,8 @@ import { handleGitHubSetup } from "./github/setup.ts";
 import { handleTelegramWebhook } from "./telegram/webhook.ts";
 
 export { RepositoryAgent } from "./agents/repository-agent.ts";
+export { GitHubMcpAgent } from "./mcp/github-agent.ts";
+export { TelegramMcpAgent } from "./mcp/telegram-agent.ts";
 
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",

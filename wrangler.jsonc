@@ -28,6 +28,14 @@
       {
         "name": "REPOSITORY_AGENT",
         "class_name": "RepositoryAgent"
+      },
+      {
+        "name": "GITHUB_MCP",
+        "class_name": "GitHubMcpAgent"
+      },
+      {
+        "name": "TELEGRAM_MCP",
+        "class_name": "TelegramMcpAgent"
       }
     ]
   },
@@ -35,6 +43,10 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["RepositoryAgent"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["GitHubMcpAgent", "TelegramMcpAgent"]
     }
   ],
   "d1_databases": [
