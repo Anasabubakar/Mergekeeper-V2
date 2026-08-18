@@ -148,6 +148,53 @@ test("accepts text content arrays from OpenAI-compatible providers", async () =>
   assert.match(messages.at(-1).body.text, /review, explain, hold/);
 });
 
+test("applies natural-language repository configuration actions", async () => {
+  const messages = [];
+  const database = createDatabase({
+    firstResults: [providerRow(), repositoryRow()],
+    allResults: [
+      result({ results: [repositoryRow()] }),
+      result({ results: [] }),
+      result({ results: [] }),
+      result({ results: [] }),
+      result({ results: [repositoryRow()] })
+    ]
+  });
+
+  const handled = await handleConversationalTelegramMessage({
+    database,
+    maintainerId: 1,
+    encryptionKey,
+    text: "Turn off auto-merge for example-org/example-repo and require strict reviews.",
+    chatId: 6276900263,
+    token: "123:test",
+    fetcher: async (input, init) => {
+      const request = new Request(input, init);
+      messages.push({ url: request.url, body: await request.json() });
+      if (request.url.includes("api.telegram.org")) {
+        return Response.json({ ok: true, result: { message_id: 1 } });
+      }
+      return Response.json({
+        choices: [{ message: { content: JSON.stringify({
+          reply: "I’ll update those repository safeguards.",
+          actions: [{
+            kind: "configure_repository",
+            repository: "example-org/example-repo",
+            mergePermission: false,
+            reviewStrictness: "strict"
+          }]
+        }) } }]
+      });
+    }
+  });
+
+  assert.equal(handled, "conversation_replied");
+  assert.match(messages.at(-1).body.text, /Updated example-org\/example-repo: merge off, strictness strict/);
+  const update = database.statements.find((statement) => statement.sql.includes("SET merge_permission"));
+  assert.deepEqual(update.bindings.slice(0, 3), [0, "squash", "strict"]);
+  assert.equal(database.statements.some((statement) => statement.sql.includes("INSERT INTO agent_memory")), true);
+});
+
 test("fails closed on an invalid model action", async () => {
   const database = createDatabase({
     firstResults: [providerRow()],

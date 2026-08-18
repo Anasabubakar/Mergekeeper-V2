@@ -11,6 +11,7 @@ import {
   upsertIssueAssignment,
   upsertIssueControl,
   upsertPullRequestHold,
+  updateRepositoryConfig,
 } from "../db/operations.ts";
 import { loadAiProviderConfig, type AiProviderConfig } from "../db/ai-provider.ts";
 import { sendTelegramMessage } from "./bot-api.ts";
@@ -25,6 +26,14 @@ type ConversationAction =
   | { kind: "hold" | "release_hold"; repository: string; pullRequestNumber: number }
   | { kind: "status"; repository: string; pullRequestNumber: number }
   | { kind: "assign"; repository: string; issueNumber: number; assigneeHandle: string }
+  | {
+      kind: "configure_repository";
+      repository: string;
+      mergePermission?: boolean;
+      mergeMethod?: "squash" | "merge";
+      reviewStrictness?: "standard" | "strict";
+      customGuidance?: string | null;
+    }
   | { kind: "merge" | "close"; repository: string; pullRequestNumber: number }
   | { kind: "comment"; repository: string; pullRequestNumber: number; body: string };
 
@@ -173,7 +182,8 @@ async function runConversationAgent(
               "If required context is ambiguous, ask a clarifying question and return no actions.",
               "Merge, close, and comment actions are allowed only when the maintainer clearly requests them and supplies an unambiguous repository and PR.",
               'Reply naturally in plain text for ordinary conversation. When an explicit action is requested, you may instead return JSON: {"reply":string,"actions":array}.',
-              'Allowed actions: scope {kind,repository,issueNumber,note}; prioritize {kind,repository,issueNumber}; hold/release_hold/status/merge/close {kind,repository,pullRequestNumber}; comment {kind,repository,pullRequestNumber,body}; assign {kind,repository,issueNumber,assigneeHandle}.',
+              'Allowed actions: scope {kind,repository,issueNumber,note}; prioritize {kind,repository,issueNumber}; hold/release_hold/status/merge/close {kind,repository,pullRequestNumber}; comment {kind,repository,pullRequestNumber,body}; assign {kind,repository,issueNumber,assigneeHandle}; configure_repository {kind,repository,mergePermission?,mergeMethod?,reviewStrictness?,customGuidance?}.',
+              "For configure_repository, include only the settings the maintainer explicitly asks to change. Use customGuidance:null only when the maintainer explicitly asks to clear guidance.",
               "Never infer destructive intent. Questions about a PR return no merge or close action.",
               "Actions are applied only after strict validation."
             ].join("\n")
@@ -236,6 +246,28 @@ async function applyActions({
       const hold = (await findPullRequestControl(database, maintainerId, repository.id, action.pullRequestNumber))?.hold === 1;
       const issueControl = event?.linked_issue_number === null || event?.linked_issue_number === undefined ? null : await findIssueControl(database, maintainerId, repository.id, event.linked_issue_number);
       summaries.push(event === null ? `No review state is recorded for ${repository.full_name} PR #${action.pullRequestNumber}.` : `${repository.full_name} PR #${action.pullRequestNumber}: state ${event.status}, CI ${event.ci_status ?? "unknown"}, hold ${hold ? "on" : "off"}, priority ${issueControl?.priority === 1 ? "high" : "normal"}.`);
+    } else if (action.kind === "configure_repository") {
+      const config = {
+        mergePermission: action.mergePermission ?? repository.merge_permission === 1,
+        mergeMethod: action.mergeMethod ?? repository.merge_method,
+        reviewStrictness: action.reviewStrictness ?? repository.review_strictness ?? "standard",
+        customGuidance: action.customGuidance === undefined ? repository.custom_guidance : action.customGuidance
+      };
+      const updated = await updateRepositoryConfig(database, maintainerId, repository.github_repository_id, config);
+      if (updated === null) continue;
+      const changed = [];
+      if (action.mergePermission !== undefined) changed.push(`merge ${action.mergePermission ? "on" : "off"}`);
+      if (action.mergeMethod !== undefined) changed.push(`method ${action.mergeMethod}`);
+      if (action.reviewStrictness !== undefined) changed.push(`strictness ${action.reviewStrictness}`);
+      if (action.customGuidance !== undefined) changed.push(`guidance ${action.customGuidance === null ? "cleared" : "updated"}`);
+      const summary = `Updated ${repository.full_name}: ${changed.join(", ")}.`;
+      await upsertAgentMemory(database, maintainerId, repository.id, {
+        memoryKind: "repository_config",
+        content: summary,
+        source: "telegram_agent",
+        sourceRef: `repository_config:${repository.full_name}:${Date.now()}`
+      });
+      summaries.push(summary);
     } else {
       const result = await executePullRequestAction({
         command: action.kind === "comment"
@@ -287,6 +319,23 @@ function validateAction(value: unknown): ConversationAction {
   if ((value.kind === "merge" || value.kind === "close") && positive(value.pullRequestNumber)) return { kind: value.kind, repository: value.repository, pullRequestNumber: value.pullRequestNumber };
   if (value.kind === "comment" && positive(value.pullRequestNumber) && typeof value.body === "string" && value.body.trim().length > 0 && value.body.length <= 65_536) return { kind: "comment", repository: value.repository, pullRequestNumber: value.pullRequestNumber, body: value.body.trim() };
   if (value.kind === "assign" && positive(value.issueNumber) && typeof value.assigneeHandle === "string" && /^@?[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(value.assigneeHandle)) return { kind: "assign", repository: value.repository, issueNumber: value.issueNumber, assigneeHandle: value.assigneeHandle.replace(/^@/, "") };
+  if (value.kind === "configure_repository") {
+    const hasMergePermission = value.mergePermission === undefined || typeof value.mergePermission === "boolean";
+    const hasMergeMethod = value.mergeMethod === undefined || value.mergeMethod === "squash" || value.mergeMethod === "merge";
+    const hasStrictness = value.reviewStrictness === undefined || value.reviewStrictness === "standard" || value.reviewStrictness === "strict";
+    const hasGuidance = value.customGuidance === undefined || value.customGuidance === null || (typeof value.customGuidance === "string" && value.customGuidance.trim().length > 0 && value.customGuidance.length <= 3000);
+    const hasSetting = value.mergePermission !== undefined || value.mergeMethod !== undefined || value.reviewStrictness !== undefined || value.customGuidance !== undefined;
+    if (hasMergePermission && hasMergeMethod && hasStrictness && hasGuidance && hasSetting) {
+      return {
+        kind: "configure_repository",
+        repository: value.repository,
+        ...(value.mergePermission === undefined ? {} : { mergePermission: value.mergePermission }),
+        ...(value.mergeMethod === undefined ? {} : { mergeMethod: value.mergeMethod }),
+        ...(value.reviewStrictness === undefined ? {} : { reviewStrictness: value.reviewStrictness }),
+        ...(value.customGuidance === undefined ? {} : { customGuidance: typeof value.customGuidance === "string" ? value.customGuidance.trim() : null })
+      };
+    }
+  }
   throw new Error("AI conversation action was malformed");
 }
 
