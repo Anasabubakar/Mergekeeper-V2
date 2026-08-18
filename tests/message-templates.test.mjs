@@ -4,7 +4,8 @@ import test from "node:test";
 import {
   formatTelegramNewPr,
   formatTelegramOutOfScope,
-  formatTelegramPreMergeStatus
+  formatTelegramPreMergeStatus,
+  formatGitHubMergeComment
 } from "../src/messages/templates.ts";
 
 test("formats the fixed new PR notification", () => {
@@ -39,5 +40,17 @@ test("formats the fixed out-of-scope escalation", () => {
       issueNumber: 42
     }),
     "⚠️ Out of scope — example-org/example-repo #73\nLinked to #42 but diff doesn't match.\nYour call — reply to merge / close / comment."
+  );
+});
+
+test("formats a maintainer merge comment with assignment eligibility", () => {
+  assert.equal(
+    formatGitHubMergeComment({
+      mergeMethod: "squash",
+      assignmentStatus: "assigned_match",
+      linkedIssueNumber: 42,
+      openerHandle: "@contributor"
+    }),
+    "**Merged**\n\nMerged with `squash`.\n\nPoint eligible: @contributor was the recorded assignee for `#42`."
   );
 });

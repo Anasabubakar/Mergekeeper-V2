@@ -172,7 +172,7 @@ async function runConversationAgent(
               "You may propose validated actions, but never invent a repository, issue, PR, assignee, or setting.",
               "If required context is ambiguous, ask a clarifying question and return no actions.",
               "Merge, close, and comment actions are allowed only when the maintainer clearly requests them and supplies an unambiguous repository and PR.",
-              'Return exactly JSON: {"reply":string,"actions":array}.',
+              'Reply naturally in plain text for ordinary conversation. When an explicit action is requested, you may instead return JSON: {"reply":string,"actions":array}.',
               'Allowed actions: scope {kind,repository,issueNumber,note}; prioritize {kind,repository,issueNumber}; hold/release_hold/status/merge/close {kind,repository,pullRequestNumber}; comment {kind,repository,pullRequestNumber,body}; assign {kind,repository,issueNumber,assigneeHandle}.',
               "Never infer destructive intent. Questions about a PR return no merge or close action.",
               "Actions are applied only after strict validation."
@@ -185,7 +185,7 @@ async function runConversationAgent(
   );
   const body = await readJson(response);
   if (!response.ok) throw new Error(`AI conversation request failed with ${response.status}`);
-  return validateConversationResult(body);
+  return parseConversationResponse(body);
 }
 
 async function applyActions({
@@ -256,7 +256,20 @@ async function applyActions({
   return summaries;
 }
 
-function validateConversationResult(value: Record<string, unknown> | null): ConversationResult {
+function parseConversationResponse(value: string | null): ConversationResult {
+  if (value === null || value.trim().length === 0 || value.length > MAX_REPLY_LENGTH) {
+    throw new Error("AI conversation response was malformed");
+  }
+
+  const parsed = parseJsonObject(value);
+  if (parsed === null) {
+    return { reply: value.trim(), actions: [] };
+  }
+
+  return validateConversationResult(parsed);
+}
+
+function validateConversationResult(value: Record<string, unknown>): ConversationResult {
   const reply = value?.reply;
   const rawActions = value?.actions;
   if (typeof reply !== "string" || reply.trim().length === 0 || reply.length > MAX_REPLY_LENGTH || !Array.isArray(rawActions) || rawActions.length > 5) {
@@ -280,15 +293,33 @@ function validateAction(value: unknown): ConversationAction {
 function positive(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value > 0; }
 function isRecord(value: unknown): value is Record<string, any> { return typeof value === "object" && value !== null && !Array.isArray(value); }
 
-async function readJson(response: Response): Promise<Record<string, unknown> | null> {
+async function readJson(response: Response): Promise<string | null> {
   const body = await readBoundedBody(response, MAX_RESPONSE_BYTES);
   try {
     const parsed: unknown = JSON.parse(new TextDecoder().decode(body));
     const choices = isRecord(parsed) && Array.isArray(parsed.choices) ? parsed.choices : [];
     const message = isRecord(choices[0]) && isRecord(choices[0].message) ? choices[0].message : null;
     const content = message?.content;
-    const object = typeof content === "string" ? JSON.parse(content) : null;
-    return isRecord(object) ? object : null;
+    if (typeof content === "string" && content.length > 0) {
+      return content;
+    }
+    if (Array.isArray(content)) {
+      const text = content
+        .filter(isRecord)
+        .map((part) => (part.type === "text" && typeof part.text === "string" ? part.text : ""))
+        .join("");
+      return text.length > 0 ? text : null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function parseJsonObject(value: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return isRecord(parsed) ? parsed : null;
   } catch {
     return null;
   }

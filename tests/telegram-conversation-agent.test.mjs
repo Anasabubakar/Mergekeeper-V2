@@ -87,6 +87,67 @@ test("does not call an LLM when the maintainer has no provider", async () => {
   assert.equal(calls, 1);
 });
 
+test("returns an ordinary natural-language reply without requiring action JSON", async () => {
+  const messages = [];
+  const database = createDatabase({
+    firstResults: [providerRow(), null],
+    allResults: [result({ results: [repositoryRow()] }), result({ results: [] }), result({ results: [] }), result({ results: [] })]
+  });
+
+  const handled = await handleConversationalTelegramMessage({
+    database,
+    maintainerId: 1,
+    encryptionKey,
+    text: "hello",
+    chatId: 6276900263,
+    token: "123:test",
+    fetcher: async (input, init) => {
+      const request = new Request(input, init);
+      messages.push({ url: request.url, body: await request.json() });
+      if (request.url.includes("api.telegram.org")) {
+        return Response.json({ ok: true, result: { message_id: 1 } });
+      }
+      return Response.json({
+        choices: [{ message: { content: "Hey. I’m ready to help with your repositories and pull requests." } }]
+      });
+    }
+  });
+
+  assert.equal(handled, "conversation_replied");
+  assert.match(messages.at(-1).body.text, /I.m ready to help/);
+  assert.equal(database.statements.some((statement) => statement.sql.includes("INSERT INTO telegram_conversations")), true);
+});
+
+test("accepts text content arrays from OpenAI-compatible providers", async () => {
+  const messages = [];
+  const database = createDatabase({
+    firstResults: [providerRow(), null],
+    allResults: [result({ results: [repositoryRow()] }), result({ results: [] }), result({ results: [] }), result({ results: [] })]
+  });
+
+  const handled = await handleConversationalTelegramMessage({
+    database,
+    maintainerId: 1,
+    encryptionKey,
+    text: "what can you do?",
+    chatId: 6276900263,
+    token: "123:test",
+    fetcher: async (input, init) => {
+      const request = new Request(input, init);
+      messages.push({ url: request.url, body: await request.json() });
+      if (request.url.includes("api.telegram.org")) {
+        return Response.json({ ok: true, result: { message_id: 1 } });
+      }
+      return Response.json({
+        choices: [{ message: { content: [{ type: "text", text: "I can review, explain, hold, and merge when safe." }] } }]
+      });
+    }
+  });
+
+  assert.equal(handled, "conversation_replied");
+  assert.match(messages.at(-1).body.text, /review, explain, hold/);
+});
+
 test("fails closed on an invalid model action", async () => {
   const database = createDatabase({
     firstResults: [providerRow()],
@@ -103,7 +164,7 @@ test("fails closed on an invalid model action", async () => {
       fetcher: async (input, init) => {
         const request = new Request(input, init);
         if (request.url.includes("api.telegram.org")) return Response.json({ ok: true, result: { message_id: 1 } });
-        return Response.json({ choices: [{ message: { content: JSON.stringify({ reply: "Done", actions: [{ kind: "merge", repository: "example-org/example-repo", pullRequestNumber: 73 }] }) } }] });
+        return Response.json({ choices: [{ message: { content: JSON.stringify({ reply: "Done", actions: [{ kind: "delete_repository", repository: "example-org/example-repo" }] }) } }] });
       }
     });
   assert.equal(handled, "conversation_failed");

@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { GitHubApiError } from "../src/github/app-auth.ts";
 import {
+  closeGitHubPullRequest,
   getGitHubPullRequestState,
   mergeGitHubPullRequest
 } from "../src/github/merge-client.ts";
@@ -134,4 +135,25 @@ test("rejects unsupported merge methods before calling GitHub", async () => {
     /squash or merge/
   );
   assert.equal(calls, 0);
+});
+
+test("closes an open pull request through the GitHub API", async () => {
+  let capturedRequest;
+  const result = await closeGitHubPullRequest({
+    owner: "example-org",
+    repository: "example-repo",
+    pullRequestNumber: 73,
+    token,
+    fetcher: async (input, init) => {
+      capturedRequest = new Request(input, init);
+      return Response.json({ state: "closed", html_url: "https://github.com/example-org/example-repo/pull/73" });
+    }
+  });
+
+  assert.deepEqual(result, {
+    state: "closed",
+    htmlUrl: "https://github.com/example-org/example-repo/pull/73"
+  });
+  assert.equal(capturedRequest.method, "PATCH");
+  assert.deepEqual(await capturedRequest.json(), { state: "closed" });
 });
