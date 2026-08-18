@@ -194,6 +194,48 @@ test("uses AgentRouter root URL with its Anthropic-compatible messages endpoint"
   assert.match(messages.at(-1).body.text, /Hello from AgentRouter/);
 });
 
+test("tries a versioned OpenAI endpoint when a provider host omits /v1", async () => {
+  const messages = [];
+  const customProvider = {
+    apiKey: "sk-custom-test",
+    baseUrl: "https://api.example.test",
+    model: "custom-model"
+  };
+  const customKey = await encryptProviderApiKey(customProvider.apiKey, {
+    maintainerId: 1,
+    encryptionKey
+  });
+  const database = createDatabase({
+    firstResults: [{
+      ai_base_url: customProvider.baseUrl,
+      ai_model: customProvider.model,
+      ai_api_key_ciphertext: customKey.ciphertext,
+      ai_api_key_nonce: customKey.nonce,
+      ai_api_key_version: customKey.version
+    }, null],
+    allResults: [result({ results: [repositoryRow()] }), result({ results: [] }), result({ results: [] }), result({ results: [] })]
+  });
+
+  const handled = await handleConversationalTelegramMessage({
+    database,
+    maintainerId: 1,
+    encryptionKey,
+    text: "hello",
+    chatId: 6276900263,
+    token: "123:test",
+    fetcher: async (input, init) => {
+      const request = new Request(input, init);
+      messages.push(request.url);
+      if (request.url.includes("api.telegram.org")) return Response.json({ ok: true, result: { message_id: 1 } });
+      if (request.url === "https://api.example.test/chat/completions") return new Response("not found", { status: 404 });
+      return Response.json({ choices: [{ message: { content: "Hello from the versioned endpoint." } }] });
+    }
+  });
+
+  assert.equal(handled, "conversation_replied");
+  assert.deepEqual(messages.slice(0, 2), ["https://api.example.test/chat/completions", "https://api.example.test/v1/chat/completions"]);
+});
+
 test("applies natural-language repository configuration actions", async () => {
   const messages = [];
   const database = createDatabase({

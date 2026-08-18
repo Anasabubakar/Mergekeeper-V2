@@ -210,7 +210,7 @@ async function runConversationAgent(
           { role: "user", content: JSON.stringify(payload) }
         ]
       };
-  const response = await httpFetcher(endpoint, {
+  const requestInit: RequestInit = {
     method: "POST",
     headers: {
       accept: "application/json",
@@ -220,7 +220,12 @@ async function runConversationAgent(
       "user-agent": "MergeKeeper/2"
     },
     body: JSON.stringify(requestBody)
-  });
+  };
+  let response = await httpFetcher(endpoint, requestInit);
+  if (!isAgentRouterRoot && (response.status === 404 || response.status === 405) && !new URL(provider.baseUrl).pathname.includes("/v1")) {
+    const versionedEndpoint = new URL("v1/chat/completions", provider.baseUrl.endsWith("/") ? provider.baseUrl : `${provider.baseUrl}/`);
+    response = await httpFetcher(versionedEndpoint, requestInit);
+  }
   const body = await readJson(response);
   if (!response.ok) throw new AiConversationProviderError(response.status);
   return parseConversationResponse(body);
