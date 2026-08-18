@@ -1,3 +1,10 @@
+import {
+  parseConnectedMcpJson,
+  parseRemoteMcpServerUrl,
+  serializeConnectedMcpServers,
+  type RemoteMcpServerConfig
+} from "../mcp/remote-server.ts";
+
 export interface RepositoryRow {
   id: number;
   maintainer_id: number;
@@ -185,6 +192,27 @@ export async function findRepositoryByGitHubId(
     .first<RepositoryRow>();
 }
 
+export async function findRepositoryById(
+  database: D1Database,
+  maintainerId: number,
+  repositoryId: number
+): Promise<RepositoryRow | null> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repositoryId, "Repository ID");
+
+  return database
+    .prepare(
+      `SELECT id, maintainer_id, github_repository_id, github_installation_id,
+              owner, name, full_name, merge_permission, merge_method, review_strictness,
+              custom_guidance, connected_mcp_json, active, created_at, updated_at
+       FROM repos
+       WHERE maintainer_id = ?
+         AND id = ?`
+    )
+    .bind(maintainerId, repositoryId)
+    .first<RepositoryRow>();
+}
+
 export async function findRepositoryByFullName(
   database: D1Database,
   maintainerId: number,
@@ -324,6 +352,83 @@ export async function updateRepositoryConfig(
     .run();
 
   return findRepositoryByGitHubId(database, maintainerId, repositoryId);
+}
+
+export async function addRepositoryRemoteMcpServer(
+  database: D1Database,
+  maintainerId: number,
+  repositoryId: number,
+  url: string
+): Promise<{ repository: RepositoryRow; server: RemoteMcpServerConfig } | null> {
+  const repository = await findRepositoryById(database, maintainerId, repositoryId);
+
+  if (repository === null || repository.active !== 1) {
+    return null;
+  }
+
+  const server = parseRemoteMcpServerUrl(url);
+  const servers = parseConnectedMcpJson(repository.connected_mcp_json);
+
+  if (!servers.some((item) => item.id === server.id)) {
+    servers.push(server);
+  }
+
+  const updated = await updateRepositoryConnectedMcpServers(
+    database,
+    maintainerId,
+    repositoryId,
+    servers
+  );
+
+  return updated === null ? null : { repository: updated, server };
+}
+
+export async function removeRepositoryRemoteMcpServer(
+  database: D1Database,
+  maintainerId: number,
+  repositoryId: number,
+  serverId: string
+): Promise<RepositoryRow | null> {
+  const repository = await findRepositoryById(database, maintainerId, repositoryId);
+
+  if (repository === null || repository.active !== 1) {
+    return null;
+  }
+
+  const servers = parseConnectedMcpJson(repository.connected_mcp_json);
+  const remaining = servers.filter((server) => server.id !== serverId);
+
+  if (remaining.length === servers.length) {
+    throw new TypeError("Remote MCP server is not connected to this repository");
+  }
+
+  return updateRepositoryConnectedMcpServers(
+    database,
+    maintainerId,
+    repositoryId,
+    remaining
+  );
+}
+
+async function updateRepositoryConnectedMcpServers(
+  database: D1Database,
+  maintainerId: number,
+  repositoryId: number,
+  servers: RemoteMcpServerConfig[]
+): Promise<RepositoryRow | null> {
+  await database
+    .prepare(
+      `UPDATE repos
+       SET connected_mcp_json = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE maintainer_id = ?
+         AND id = ?
+         AND active = 1`
+    )
+    .bind(serializeConnectedMcpServers(servers), maintainerId, repositoryId)
+    .run();
+
+  return findRepositoryById(database, maintainerId, repositoryId);
 }
 
 export async function upsertIssueAssignment(

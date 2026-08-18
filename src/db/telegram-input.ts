@@ -2,7 +2,7 @@ export interface TelegramInputSession {
   maintainerId: number;
   repositoryId: number;
   repositoryFullName: string;
-  inputKind: "repository_guidance";
+  inputKind: "repository_guidance" | "remote_mcp_url";
 }
 
 export async function startRepositoryGuidanceInput(
@@ -32,6 +32,14 @@ export async function startRepositoryGuidanceInput(
   return getTelegramInputSession(database, maintainerId);
 }
 
+export async function startRemoteMcpUrlInput(
+  database: D1Database,
+  maintainerId: number,
+  repositoryId: number
+): Promise<TelegramInputSession | null> {
+  return startTelegramInput(database, maintainerId, repositoryId, "remote_mcp_url");
+}
+
 export async function getTelegramInputSession(
   database: D1Database,
   maintainerId: number
@@ -56,7 +64,10 @@ export async function getTelegramInputSession(
       full_name: string;
     }>();
 
-  if (row === null || row.input_kind !== "repository_guidance") {
+  if (
+    row === null ||
+    (row.input_kind !== "repository_guidance" && row.input_kind !== "remote_mcp_url")
+  ) {
     return null;
   }
 
@@ -66,6 +77,34 @@ export async function getTelegramInputSession(
     repositoryFullName: row.full_name,
     inputKind: row.input_kind
   };
+}
+
+async function startTelegramInput(
+  database: D1Database,
+  maintainerId: number,
+  repositoryId: number,
+  inputKind: TelegramInputSession["inputKind"]
+): Promise<TelegramInputSession | null> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repositoryId, "Repository ID");
+
+  await database
+    .prepare(
+      `INSERT INTO telegram_input_sessions (maintainer_id, repo_id, input_kind)
+       SELECT ?, id, ?
+       FROM repos
+       WHERE id = ?
+         AND maintainer_id = ?
+         AND active = 1
+       ON CONFLICT (maintainer_id) DO UPDATE SET
+         repo_id = excluded.repo_id,
+         input_kind = excluded.input_kind,
+         updated_at = CURRENT_TIMESTAMP`
+    )
+    .bind(maintainerId, inputKind, repositoryId, maintainerId)
+    .run();
+
+  return getTelegramInputSession(database, maintainerId);
 }
 
 export async function clearTelegramInputSession(
