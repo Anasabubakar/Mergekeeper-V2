@@ -1127,6 +1127,31 @@ export async function listAgentMemory(
   return result.results;
 }
 
+export async function listMaintainerAgentMemory(
+  database: D1Database,
+  maintainerId: number,
+  limit = 100
+): Promise<AgentMemoryRow[]> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  if (!Number.isSafeInteger(limit) || limit <= 0 || limit > 1000) {
+    throw new TypeError("Memory limit must be an integer between 1 and 1000");
+  }
+
+  const result = await database
+    .prepare(
+      `SELECT id, maintainer_id, repo_id, memory_kind, content, source,
+              source_ref, embedding_ref, created_at, updated_at
+       FROM agent_memory
+       WHERE maintainer_id = ?
+       ORDER BY updated_at DESC, id DESC
+       LIMIT ?`
+    )
+    .bind(maintainerId, limit)
+    .all<AgentMemoryRow>();
+
+  return result.results;
+}
+
 function assertPositiveSafeInteger(value: number, label: string): void {
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new TypeError(`${label} must be a positive integer`);

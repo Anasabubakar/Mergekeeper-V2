@@ -4,7 +4,7 @@ import {
   findPullRequestControl,
   findPullRequestEventByNumber,
   listActiveRepositories,
-  listAgentMemory,
+  listMaintainerAgentMemory,
   listRecentPullRequestStates,
   listTelegramConversationMessages,
   upsertAgentMemory,
@@ -129,11 +129,7 @@ async function runConversationAgent(
     listTelegramConversationMessages(database, maintainerId, 20),
     listRecentPullRequestStates(database, maintainerId, 50)
   ]);
-  const memories = (
-    await Promise.all(
-      repositories.map((repository) => listAgentMemory(database, maintainerId, repository.id, undefined, 30))
-    )
-  ).flat();
+  const memories = await listMaintainerAgentMemory(database, maintainerId, 100);
   const repositoryNames = new Map(repositories.map((repository) => [repository.id, repository.full_name]));
   const payload = {
     repositories: repositories.map((repository) => ({

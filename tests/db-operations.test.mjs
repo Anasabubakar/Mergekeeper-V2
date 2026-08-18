@@ -15,6 +15,7 @@ import {
   findRepositoryByFullName,
   listActiveRepositories,
   listAgentMemory,
+  listMaintainerAgentMemory,
   updateRepositoryConfig,
   updatePullRequestCiStatus,
   synchronizeInstallationRepositories,
@@ -465,6 +466,26 @@ test("rejects unbounded memory reads", async () => {
   const database = createDatabase();
 
   await assert.rejects(listAgentMemory(database, 1, 4, undefined, 1001), /between 1 and 1000/);
+});
+
+test("lists maintainer memory in one tenant-scoped query", async () => {
+  const memories = [{
+    id: 21,
+    maintainer_id: 1,
+    repo_id: 4,
+    memory_kind: "convention",
+    content: "Tests accompany behavior changes.",
+    source: "telegram",
+    source_ref: "update:9001",
+    embedding_ref: null,
+    created_at: "2026-08-16 12:00:00",
+    updated_at: "2026-08-16 12:00:00"
+  }];
+  const database = createDatabase({ allResults: [result({ results: memories })] });
+
+  assert.deepEqual(await listMaintainerAgentMemory(database, 1, 100), memories);
+  assert.deepEqual(database.statements[0].bindings, [1, 100]);
+  assert.match(database.statements[0].sql, /WHERE maintainer_id = \?/);
 });
 
 function createDatabase({ firstResults = [], runResults = [], allResults = [] } = {}) {
