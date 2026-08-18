@@ -54,6 +54,8 @@ import {
 } from "./mcp-menu.ts";
 import { parseMaintainerControl, type MaintainerControl } from "./maintainer-controls.ts";
 import { handleConversationalTelegramMessage } from "./conversation-agent.ts";
+import { parsePullRequestActionCommand } from "./pull-request-action-command.ts";
+import { handlePullRequestAction } from "./pull-request-action.ts";
 
 const MAX_TELEGRAM_PAYLOAD_BYTES = 1024 * 1024;
 const TELEGRAM_SECRET_HEADER = "x-telegram-bot-api-secret-token";
@@ -67,6 +69,8 @@ type TelegramWebhookEnv = Pick<
   Env,
   | "AI_CONFIG_ENCRYPTION_KEY"
   | "DB"
+  | "GITHUB_APP_ID"
+  | "GITHUB_APP_PRIVATE_KEY"
   | "GITHUB_APP_SLUG"
   | "TELEGRAM_BOT_TOKEN"
   | "TELEGRAM_BOT_USERNAME"
@@ -77,6 +81,7 @@ type TelegramWebhookEnv = Pick<
 
 export interface TelegramWebhookDependencies {
   now?: Date;
+  githubFetcher?: typeof fetch;
   telegramFetcher?: typeof fetch;
 }
 
@@ -259,6 +264,22 @@ export async function handleTelegramWebhook(
 
     const assignmentInstruction = parseAssignmentInstruction(metadata.text);
 
+    const pullRequestAction = parsePullRequestActionCommand(metadata.text);
+    if (pullRequestAction !== null) {
+      const handled = await handlePullRequestAction({
+        command: pullRequestAction,
+        database: env.DB,
+        maintainerId: maintainer.id,
+        chatId: metadata.chatId,
+        token: env.TELEGRAM_BOT_TOKEN,
+        githubAppId: env.GITHUB_APP_ID,
+        githubPrivateKey: env.GITHUB_APP_PRIVATE_KEY,
+        fetcher: dependencies.githubFetcher,
+        telegramFetcher: dependencies.telegramFetcher
+      });
+      return jsonResponse({ accepted: true, handled }, 202);
+    }
+
     const maintainerControl = parseMaintainerControl(metadata.text);
     if (maintainerControl !== null) {
       return handleMaintainerControl({
@@ -384,6 +405,9 @@ export async function handleTelegramWebhook(
         text: metadata.text,
         chatId: metadata.chatId,
         token: env.TELEGRAM_BOT_TOKEN,
+        githubAppId: env.GITHUB_APP_ID,
+        githubPrivateKey: env.GITHUB_APP_PRIVATE_KEY,
+        githubFetcher: dependencies.githubFetcher,
         fetcher: dependencies.telegramFetcher
       });
       return jsonResponse({ accepted: true, handled }, 202);

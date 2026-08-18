@@ -967,6 +967,33 @@ export async function completePullRequestDecision(
   return result.meta.changes === 1;
 }
 
+export async function updatePullRequestStatus(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  prNumber: number,
+  status: string
+): Promise<boolean> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertPositiveSafeInteger(prNumber, "Pull request number");
+  assertNonEmpty(status, "Pull request status");
+
+  const result = await database
+    .prepare(
+      `UPDATE pr_events
+       SET status = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE maintainer_id = ?
+         AND repo_id = ?
+         AND pr_number = ?`
+    )
+    .bind(status, maintainerId, repoId, prNumber)
+    .run();
+
+  return result.meta.changes > 0;
+}
+
 export async function addAgentMemory(
   database: D1Database,
   maintainerId: number,

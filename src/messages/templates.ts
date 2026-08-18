@@ -16,14 +16,39 @@ export function formatTelegramPreMergeStatus(input: {
   pullRequestNumber: number;
   issueNumber: number;
   reviewSummary: string;
+  scopeStatus?: "in_scope" | "needs_call";
 }): string {
   return [
     " Status — " + singleLine(input.repository) + " #" + input.pullRequestNumber,
     "Issue: #" + input.issueNumber,
-    "Scope: \u2705 in scope",
+    input.scopeStatus === "needs_call"
+      ? "Scope: \u26a0\ufe0f needs your call"
+      : "Scope: \u2705 in scope",
     "CI: \u2705 passing",
     "Review: " + singleLine(input.reviewSummary)
   ].join("\n");
+}
+
+export function formatGitHubMergeComment(input: {
+  mergeMethod: "squash" | "merge";
+  assignmentStatus: string | null;
+  linkedIssueNumber: number | null;
+  openerHandle: string;
+}): string {
+  const lines = ["**Merged**", "", "Merged with `" + input.mergeMethod + "`."];
+
+  if (input.assignmentStatus === "assigned_match" && input.linkedIssueNumber !== null) {
+    lines.push(
+      "",
+      "Point eligible: @" +
+        input.openerHandle.replace(/^@/, "") +
+        " was the recorded assignee for `#" +
+        input.linkedIssueNumber +
+        "`."
+    );
+  }
+
+  return lines.join("\n");
 }
 
 export function formatTelegramOutOfScope(input: {

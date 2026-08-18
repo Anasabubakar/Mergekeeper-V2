@@ -20,6 +20,11 @@ export interface GitHubMergeResult {
   sha: string | null;
 }
 
+export interface GitHubCloseResult {
+  state: "closed";
+  htmlUrl: string;
+}
+
 export async function getGitHubPullRequestState({
   owner,
   repository,
@@ -138,6 +143,55 @@ export async function mergeGitHubPullRequest({
     message: payload.message,
     sha: typeof payload.sha === "string" ? payload.sha : null
   };
+}
+
+export async function closeGitHubPullRequest({
+  owner,
+  repository,
+  pullRequestNumber,
+  token,
+  fetcher = fetch
+}: {
+  owner: string;
+  repository: string;
+  pullRequestNumber: number;
+  token: string;
+  fetcher?: typeof fetch;
+}): Promise<GitHubCloseResult> {
+  assertCommonInput(owner, repository, pullRequestNumber, token);
+
+  const response = await fetcher(
+    GITHUB_API_URL +
+      "/repos/" +
+      encodeURIComponent(owner) +
+      "/" +
+      encodeURIComponent(repository) +
+      "/pulls/" +
+      pullRequestNumber,
+    {
+      method: "PATCH",
+      headers: {
+        ...githubHeaders(token),
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({ state: "closed" })
+    }
+  );
+  const payload = await readGitHubJson(response, "pull request close");
+
+  if (
+    payload.state !== "closed" ||
+    typeof payload.html_url !== "string" ||
+    payload.html_url.length === 0
+  ) {
+    throw new GitHubApiError(
+      "GitHub pull request close response was malformed",
+      response.status,
+      response.headers.get("x-github-request-id")
+    );
+  }
+
+  return { state: "closed", htmlUrl: payload.html_url };
 }
 
 async function readGitHubJson(

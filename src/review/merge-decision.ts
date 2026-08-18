@@ -16,7 +16,10 @@ import {
   createGitHubPullRequestReview
 } from "../github/review-client.ts";
 import { sendTelegramMessage } from "../telegram/bot-api.ts";
-import { formatTelegramPreMergeStatus } from "../messages/templates.ts";
+import {
+  formatGitHubMergeComment,
+  formatTelegramPreMergeStatus
+} from "../messages/templates.ts";
 
 export type MergeDecisionOutcome =
   | "approved"
@@ -272,7 +275,12 @@ export async function evaluateMergeDecision({
         repository: repository.name,
         issueNumber: pullRequest.pr_number,
         token: installationToken,
-        body: formatMergeComment(repository, pullRequest),
+        body: formatGitHubMergeComment({
+          mergeMethod: repository.merge_method,
+          assignmentStatus: pullRequest.assignment_status,
+          linkedIssueNumber: pullRequest.linked_issue_number,
+          openerHandle: pullRequest.opener_handle
+        }),
         fetcher: githubFetcher
       });
     } catch (error) {
@@ -342,27 +350,4 @@ function ciOutcome(state: Exclude<GitHubCiState, "passing">): MergeDecisionOutco
   }
 
   return "ci_pending";
-}
-
-function formatMergeComment(
-  repository: RepositoryRow,
-  pullRequest: PullRequestEventRow
-): string {
-  const lines = ["**Merged**", "", "Merged with `" + repository.merge_method + "`."];
-
-  if (
-    pullRequest.assignment_status === "assigned_match" &&
-    pullRequest.linked_issue_number !== null
-  ) {
-    lines.push(
-      "",
-      "Point eligible: @" +
-        pullRequest.opener_handle.replace(/^@/, "") +
-        " was the recorded assignee for `#" +
-        pullRequest.linked_issue_number +
-        "`."
-    );
-  }
-
-  return lines.join("\n");
 }
