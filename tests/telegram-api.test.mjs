@@ -7,6 +7,7 @@ import {
   editTelegramMessage,
   getTelegramBot,
   sendTelegramMessage,
+  sendTelegramTypingAction,
   setTelegramCommands,
   setTelegramWebhook,
   TelegramApiError
@@ -123,6 +124,24 @@ test("sends plain text messages", async () => {
     { messageId: 77 }
   );
   assert.deepEqual(await capturedRequest.json(), { chat_id: 6276900263, text: "Status" });
+});
+
+test("shows Telegram's typing action", async () => {
+  let capturedRequest;
+  const fetcher = async (input, init) => {
+    capturedRequest = new Request(input, init);
+    return Response.json({ ok: true, result: true });
+  };
+
+  assert.equal(
+    await sendTelegramTypingAction({ token, chatId: 6276900263, fetcher }),
+    true
+  );
+  assert.equal(capturedRequest.url, `https://api.telegram.org/bot${token}/sendChatAction`);
+  assert.deepEqual(await capturedRequest.json(), {
+    chat_id: 6276900263,
+    action: "typing"
+  });
 });
 
 test("deletes an incoming private-chat message", async () => {

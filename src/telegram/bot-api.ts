@@ -134,6 +134,32 @@ export async function sendTelegramMessage({
   return { messageId: result.message_id };
 }
 
+export async function sendTelegramTypingAction({
+  token,
+  chatId,
+  fetcher = fetch
+}: {
+  token: string;
+  chatId: number | string;
+  fetcher?: typeof fetch;
+}): Promise<true> {
+  const result = await callTelegramApi({
+    token,
+    method: "sendChatAction",
+    body: {
+      chat_id: chatId,
+      action: "typing"
+    },
+    fetcher
+  });
+
+  if (result !== true) {
+    throw new TelegramApiError("Telegram sendChatAction response was malformed", null);
+  }
+
+  return true;
+}
+
 export async function editTelegramMessage({
   token,
   chatId,
