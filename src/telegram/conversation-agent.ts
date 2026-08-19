@@ -14,13 +14,17 @@ import {
   updateRepositoryConfig,
 } from "../db/operations.ts";
 import { loadAiProviderConfig, type AiProviderConfig } from "../db/ai-provider.ts";
-import { sendTelegramMessage } from "./bot-api.ts";
+import { sendTelegramMessage, sendTelegramTypingAction } from "./bot-api.ts";
 import { executePullRequestAction } from "./pull-request-action.ts";
 import { extractProviderText } from "../ai/provider-response.ts";
 
 const MAX_RESPONSE_BYTES = 512 * 1024;
 const MAX_REPLY_LENGTH = 4000;
-const AI_PROVIDER_TIMEOUT_MS = 20_000;
+const AI_PROVIDER_TIMEOUT_MS = 45_000;
+const TYPING_HEARTBEAT_MS = 4_000;
+const CONVERSATION_HISTORY_LIMIT = 10;
+const RECENT_PULL_REQUEST_LIMIT = 20;
+const AGENT_MEMORY_LIMIT = 30;
 
 class AiConversationProviderError extends Error {
   readonly status: number;
@@ -106,6 +110,11 @@ export async function handleConversationalTelegramMessage({
   }
 
   await addTelegramConversationMessage(database, maintainerId, "user", text);
+  await sendTypingBestEffort({ token, chatId, fetcher });
+  const typingHeartbeat = setInterval(() => {
+    void sendTypingBestEffort({ token, chatId, fetcher });
+  }, TYPING_HEARTBEAT_MS);
+
   try {
     const result = await runConversationAgent(database, maintainerId, provider, fetcher);
     const actionSummary = await applyActions({
@@ -142,6 +151,8 @@ export async function handleConversationalTelegramMessage({
     await addTelegramConversationMessage(database, maintainerId, "assistant", reply);
     await sendTelegramMessage({ token, chatId, text: reply, fetcher });
     return "conversation_failed";
+  } finally {
+    clearInterval(typingHeartbeat);
   }
 }
 
@@ -154,10 +165,10 @@ async function runConversationAgent(
   const httpFetcher = fetcher ?? fetch;
   const [repositories, conversation, pullRequests] = await Promise.all([
     listActiveRepositories(database, maintainerId),
-    listTelegramConversationMessages(database, maintainerId, 20),
-    listRecentPullRequestStates(database, maintainerId, 50)
+    listTelegramConversationMessages(database, maintainerId, CONVERSATION_HISTORY_LIMIT),
+    listRecentPullRequestStates(database, maintainerId, RECENT_PULL_REQUEST_LIMIT)
   ]);
-  const memories = await listMaintainerAgentMemory(database, maintainerId, 100);
+  const memories = await listMaintainerAgentMemory(database, maintainerId, AGENT_MEMORY_LIMIT);
   const repositoryNames = new Map(repositories.map((repository) => [repository.id, repository.full_name]));
   const payload = {
     repositories: repositories.map((repository) => ({
@@ -427,4 +438,24 @@ async function readBoundedBody(response: Response, limit: number): Promise<Array
     offset += chunk.byteLength;
   }
   return body.buffer;
+}
+
+async function sendTypingBestEffort({
+  token,
+  chatId,
+  fetcher
+}: {
+  token: string;
+  chatId: number;
+  fetcher?: typeof fetch;
+}): Promise<void> {
+  try {
+    await sendTelegramTypingAction({ token, chatId, fetcher });
+  } catch (error) {
+    console.error(JSON.stringify({
+      log: "telegram_typing_action_failed",
+      chatId,
+      message: error instanceof Error ? error.message : "unknown_error"
+    }));
+  }
 }

@@ -49,7 +49,7 @@ test("answers a natural-language maintainer request and applies a validated hold
       const request = new Request(input, init);
       messages.push({ url: request.url, body: await request.json() });
       if (request.url.includes("api.telegram.org")) {
-        return Response.json({ ok: true, result: { message_id: 1 } });
+        return telegramResponse(request);
       }
       return Response.json({
         choices: [{ message: { content: JSON.stringify({
@@ -61,7 +61,9 @@ test("answers a natural-language maintainer request and applies a validated hold
   });
 
   assert.equal(handled, "conversation_replied");
-  assert.equal(messages[0].body.model, provider.model);
+  assert.equal(messages[0].url.endsWith("/sendChatAction"), true);
+  assert.deepEqual(messages[0].body, { chat_id: 6276900263, action: "typing" });
+  assert.equal(messages[1].body.model, provider.model);
   assert.equal(messages.at(-1).body.chat_id, 6276900263);
   assert.equal(database.statements.some((statement) => statement.sql.includes("INSERT INTO pull_request_controls")), true);
   assert.equal(database.statements.some((statement) => statement.sql.includes("INSERT INTO telegram_conversations")), true);
@@ -105,7 +107,7 @@ test("returns an ordinary natural-language reply without requiring action JSON",
       const request = new Request(input, init);
       messages.push({ url: request.url, body: await request.json() });
       if (request.url.includes("api.telegram.org")) {
-        return Response.json({ ok: true, result: { message_id: 1 } });
+        return telegramResponse(request);
       }
       return Response.json({
         choices: [{ message: { content: "Hey. I’m ready to help with your repositories and pull requests." } }]
@@ -136,7 +138,7 @@ test("accepts text content arrays from OpenAI-compatible providers", async () =>
       const request = new Request(input, init);
       messages.push({ url: request.url, body: await request.json() });
       if (request.url.includes("api.telegram.org")) {
-        return Response.json({ ok: true, result: { message_id: 1 } });
+        return telegramResponse(request);
       }
       return Response.json({
         choices: [{ message: { content: [{ type: "text", text: "I can review, explain, hold, and merge when safe." }] } }]
@@ -183,16 +185,16 @@ test("uses an explicitly configured Anthropic messages endpoint", async () => {
       const request = new Request(input, init);
       messages.push({ url: request.url, body: await request.json() });
       if (request.url.includes("api.telegram.org")) {
-        return Response.json({ ok: true, result: { message_id: 1 } });
+        return telegramResponse(request);
       }
       return Response.json({ content: [{ type: "text", text: "Hello from the provider." }] });
     }
   });
 
   assert.equal(handled, "conversation_replied");
-  assert.equal(messages[0].url, "https://api.example.test/messages");
-  assert.equal(messages[0].body.model, anthropicProvider.model);
-  assert.equal(messages[0].body.messages[0].role, "user");
+  const providerMessage = messages.find((message) => message.url === "https://api.example.test/messages");
+  assert.equal(providerMessage.body.model, anthropicProvider.model);
+  assert.equal(providerMessage.body.messages[0].role, "user");
   assert.match(messages.at(-1).body.text, /Hello from the provider/);
 });
 
@@ -228,14 +230,14 @@ test("does not guess a versioned endpoint for a custom provider", async () => {
     fetcher: async (input, init) => {
       const request = new Request(input, init);
       messages.push(request.url);
-      if (request.url.includes("api.telegram.org")) return Response.json({ ok: true, result: { message_id: 1 } });
+      if (request.url.includes("api.telegram.org")) return telegramResponse(request);
       if (request.url === "https://api.example.test/chat/completions") return new Response("not found", { status: 404 });
       return Response.json({ choices: [{ message: { content: "Hello from the versioned endpoint." } }] });
     }
   });
 
   assert.equal(handled, "conversation_failed");
-  assert.deepEqual(messages.slice(0, 1), ["https://api.example.test/chat/completions"]);
+  assert.deepEqual(messages.filter((url) => !url.includes("api.telegram.org")), ["https://api.example.test/chat/completions"]);
 });
 
 test("applies natural-language repository configuration actions", async () => {
@@ -262,7 +264,7 @@ test("applies natural-language repository configuration actions", async () => {
       const request = new Request(input, init);
       messages.push({ url: request.url, body: await request.json() });
       if (request.url.includes("api.telegram.org")) {
-        return Response.json({ ok: true, result: { message_id: 1 } });
+        return telegramResponse(request);
       }
       return Response.json({
         choices: [{ message: { content: JSON.stringify({
@@ -300,7 +302,7 @@ test("fails closed on an invalid model action", async () => {
       token: "123:test",
       fetcher: async (input, init) => {
         const request = new Request(input, init);
-        if (request.url.includes("api.telegram.org")) return Response.json({ ok: true, result: { message_id: 1 } });
+        if (request.url.includes("api.telegram.org")) return telegramResponse(request);
         return Response.json({ choices: [{ message: { content: JSON.stringify({ reply: "Done", actions: [{ kind: "delete_repository", repository: "example-org/example-repo" }] }) } }] });
       }
     });
@@ -326,7 +328,7 @@ test("explains provider authentication failures without exposing credentials", a
       const request = new Request(input, init);
       if (request.url.includes("api.telegram.org")) {
         messages.push(await request.json());
-        return Response.json({ ok: true, result: { message_id: 1 } });
+        return telegramResponse(request);
       }
       return new Response(JSON.stringify({ error: { message: "invalid api key" } }), { status: 401, headers: { "content-type": "application/json" } });
     }
@@ -356,7 +358,7 @@ test("times out a stalled provider and still sends a Telegram reply", async () =
       const request = new Request(input, init);
       if (request.url.includes("api.telegram.org")) {
         messages.push(await request.json());
-        return Response.json({ ok: true, result: { message_id: 1 } });
+        return telegramResponse(request);
       }
       throw new DOMException("timed out", "TimeoutError");
     }
@@ -365,6 +367,44 @@ test("times out a stalled provider and still sends a Telegram reply", async () =
   assert.equal(handled, "conversation_failed");
   assert.match(messages.at(-1).text, /provider timed out/i);
   assert.match(messages.at(-1).text, /\/ai/);
+});
+
+test("limits conversational state sent to the provider", async () => {
+  const database = createDatabase({
+    firstResults: [providerRow(), null],
+    allResults: [
+      result({ results: [repositoryRow()] }),
+      result({ results: [] }),
+      result({ results: [] }),
+      result({ results: [] })
+    ]
+  });
+  let providerBody;
+
+  const handled = await handleConversationalTelegramMessage({
+    database,
+    maintainerId: 1,
+    encryptionKey,
+    text: "What is the repository status?",
+    chatId: 6276900263,
+    token: "123:test",
+    fetcher: async (input, init) => {
+      const request = new Request(input, init);
+      if (request.url.includes("api.telegram.org")) {
+        const body = await request.json();
+        return Response.json({ ok: true, result: request.url.endsWith("/sendChatAction") ? true : { message_id: 1 } });
+      }
+      providerBody = await request.json();
+      return Response.json({ choices: [{ message: { content: "The repository is connected." } }] });
+    }
+  });
+
+  assert.equal(handled, "conversation_replied");
+  const queries = database.statements.filter((statement) => statement.sql.includes("LIMIT ?"));
+  assert.equal(queries.some((statement) => statement.bindings.includes(10)), true);
+  assert.equal(queries.some((statement) => statement.bindings.includes(20)), true);
+  assert.equal(queries.some((statement) => statement.bindings.includes(30)), true);
+  assert.equal(providerBody.model, provider.model);
 });
 
 function providerRow() {
@@ -423,6 +463,13 @@ function createDatabase({ firstResults = [], allResults = [] } = {}) {
     }
   };
   return database;
+}
+
+function telegramResponse(request) {
+  return Response.json({
+    ok: true,
+    result: request.url.endsWith("/sendChatAction") ? true : { message_id: 1 }
+  });
 }
 
 function result({ changes = 0, results = [], lastRowId = 0 } = {}) {
