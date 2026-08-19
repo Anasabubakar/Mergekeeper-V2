@@ -3,6 +3,7 @@ import {
   encryptProviderApiKey,
   type EncryptedProviderApiKey
 } from "../ai/provider-credentials.ts";
+import type { AiResponseFormat } from "../ai/provider-templates.ts";
 
 const MAX_BASE_URL_LENGTH = 2048;
 const MAX_MODEL_LENGTH = 256;
@@ -13,23 +14,29 @@ export interface AiProviderConfigInput {
   model: string;
   apiKey: string;
   encryptionKey: string;
+  responseFormat?: AiResponseFormat;
+  templateId?: string | null;
 }
 
 export interface AiProviderConfig {
   baseUrl: string;
   model: string;
   apiKey: string;
+  responseFormat: AiResponseFormat;
+  templateId: string | null;
 }
 
 export interface AiProviderStatus {
   baseUrl: string;
   model: string;
+  responseFormat: AiResponseFormat;
+  templateId: string | null;
 }
 
 export type AiProviderSetupSession =
-  | { stage: "base_url"; baseUrl: null; model: null; expiresAt: string }
-  | { stage: "model"; baseUrl: string; model: null; expiresAt: string }
-  | { stage: "api_key"; baseUrl: string; model: string; expiresAt: string };
+  | { stage: "base_url"; baseUrl: null; model: null; responseFormat: "openai_chat"; templateId: null; expiresAt: string }
+  | { stage: "model"; baseUrl: string; model: null; responseFormat: "openai_chat"; templateId: null; expiresAt: string }
+  | { stage: "api_key"; baseUrl: string; model: string; responseFormat: AiResponseFormat; templateId: string | null; expiresAt: string };
 
 interface AiProviderRow {
   ai_base_url: string | null;
@@ -37,6 +44,8 @@ interface AiProviderRow {
   ai_api_key_ciphertext: string | null;
   ai_api_key_nonce: string | null;
   ai_api_key_version: number | null;
+  ai_response_format: AiResponseFormat | null;
+  ai_provider_template: string | null;
 }
 
 export async function configureAiProvider(
@@ -45,7 +54,7 @@ export async function configureAiProvider(
   input: AiProviderConfigInput
 ): Promise<AiProviderStatus | null> {
   assertMaintainerId(maintainerId);
-  const { baseUrl, model } = normalizeAiProviderDetails(input);
+  const { baseUrl, model, responseFormat, templateId } = normalizeAiProviderDetails(input);
   const apiKey = normalizeApiKey(input.apiKey);
   const encrypted = await encryptProviderApiKey(apiKey, {
     maintainerId,
@@ -57,6 +66,8 @@ export async function configureAiProvider(
       `UPDATE maintainers
        SET ai_base_url = ?,
            ai_model = ?,
+           ai_response_format = ?,
+           ai_provider_template = ?,
            ai_api_key_ciphertext = ?,
            ai_api_key_nonce = ?,
            ai_api_key_version = ?,
@@ -66,6 +77,8 @@ export async function configureAiProvider(
     .bind(
       baseUrl,
       model,
+      responseFormat,
+      templateId,
       encrypted.ciphertext,
       encrypted.nonce,
       encrypted.version,
@@ -77,35 +90,37 @@ export async function configureAiProvider(
     return null;
   }
 
-  return { baseUrl, model };
+  return { baseUrl, model, responseFormat, templateId };
 }
 
 export async function createAiProviderSetup(
   database: D1Database,
   maintainerId: number,
-  input: AiProviderStatus,
+  input: Pick<AiProviderStatus, "baseUrl" | "model"> & Partial<Pick<AiProviderStatus, "responseFormat" | "templateId">>,
   now = new Date()
 ): Promise<Extract<AiProviderSetupSession, { stage: "api_key" }>> {
   assertMaintainerId(maintainerId);
   assertValidDate(now);
-  const { baseUrl, model } = normalizeAiProviderDetails(input);
+  const { baseUrl, model, responseFormat, templateId } = normalizeAiProviderDetails(input);
   const expiresAt = new Date(now.getTime() + AI_PROVIDER_SETUP_TTL_MS).toISOString();
 
   await database
     .prepare(
-      `INSERT INTO ai_provider_setup_sessions (maintainer_id, stage, base_url, model, expires_at)
-       VALUES (?, 'api_key', ?, ?, ?)
+      `INSERT INTO ai_provider_setup_sessions (maintainer_id, stage, base_url, model, response_format, template_id, expires_at)
+       VALUES (?, 'api_key', ?, ?, ?, ?, ?)
        ON CONFLICT (maintainer_id) DO UPDATE SET
          stage = excluded.stage,
          base_url = excluded.base_url,
          model = excluded.model,
+         response_format = excluded.response_format,
+         template_id = excluded.template_id,
          expires_at = excluded.expires_at,
          updated_at = CURRENT_TIMESTAMP`
     )
-    .bind(maintainerId, baseUrl, model, expiresAt)
+    .bind(maintainerId, baseUrl, model, responseFormat, templateId, expiresAt)
     .run();
 
-  return { stage: "api_key", baseUrl, model, expiresAt };
+  return { stage: "api_key", baseUrl, model, responseFormat, templateId, expiresAt };
 }
 
 export async function createCustomAiProviderSetup(
@@ -119,19 +134,21 @@ export async function createCustomAiProviderSetup(
 
   await database
     .prepare(
-      `INSERT INTO ai_provider_setup_sessions (maintainer_id, stage, base_url, model, expires_at)
-       VALUES (?, 'base_url', NULL, NULL, ?)
+      `INSERT INTO ai_provider_setup_sessions (maintainer_id, stage, base_url, model, response_format, template_id, expires_at)
+       VALUES (?, 'base_url', NULL, NULL, 'openai_chat', NULL, ?)
        ON CONFLICT (maintainer_id) DO UPDATE SET
          stage = excluded.stage,
          base_url = NULL,
          model = NULL,
+         response_format = 'openai_chat',
+         template_id = NULL,
          expires_at = excluded.expires_at,
          updated_at = CURRENT_TIMESTAMP`
     )
     .bind(maintainerId, expiresAt)
     .run();
 
-  return { stage: "base_url", baseUrl: null, model: null, expiresAt };
+  return { stage: "base_url", baseUrl: null, model: null, responseFormat: "openai_chat", templateId: null, expiresAt };
 }
 
 export async function setAiProviderSetupBaseUrl(
@@ -186,7 +203,7 @@ export async function findActiveAiProviderSetup(
 
   const row = await database
     .prepare(
-      `SELECT stage, base_url, model, expires_at
+      `SELECT stage, base_url, model, response_format, template_id, expires_at
        FROM ai_provider_setup_sessions
        WHERE maintainer_id = ?
          AND expires_at > ?`
@@ -196,6 +213,8 @@ export async function findActiveAiProviderSetup(
       stage: "base_url" | "model" | "api_key";
       base_url: string | null;
       model: string | null;
+      response_format: AiResponseFormat | null;
+      template_id: string | null;
       expires_at: string;
     }>();
 
@@ -204,11 +223,11 @@ export async function findActiveAiProviderSetup(
   }
 
   if (row.stage === "base_url" && row.base_url === null && row.model === null) {
-    return { stage: row.stage, baseUrl: null, model: null, expiresAt: row.expires_at };
+    return { stage: row.stage, baseUrl: null, model: null, responseFormat: "openai_chat", templateId: null, expiresAt: row.expires_at };
   }
 
   if (row.stage === "model" && row.base_url !== null && row.model === null) {
-    return { stage: row.stage, baseUrl: row.base_url, model: null, expiresAt: row.expires_at };
+    return { stage: row.stage, baseUrl: row.base_url, model: null, responseFormat: "openai_chat", templateId: null, expiresAt: row.expires_at };
   }
 
   if (row.stage === "api_key" && row.base_url !== null && row.model !== null) {
@@ -216,6 +235,8 @@ export async function findActiveAiProviderSetup(
       stage: row.stage,
       baseUrl: row.base_url,
       model: row.model,
+      responseFormat: row.response_format ?? "openai_chat",
+      templateId: row.template_id ?? null,
       expiresAt: row.expires_at
     };
   }
@@ -247,7 +268,9 @@ export async function getAiProviderStatus(
 
   return {
     baseUrl: row.ai_base_url,
-    model: row.ai_model
+    model: row.ai_model,
+    responseFormat: row.ai_response_format ?? "openai_chat",
+    templateId: row.ai_provider_template ?? null
   };
 }
 
@@ -274,7 +297,9 @@ export async function loadAiProviderConfig(
   return {
     baseUrl: row.ai_base_url,
     model: row.ai_model,
-    apiKey
+    apiKey,
+    responseFormat: row.ai_response_format ?? "openai_chat",
+    templateId: row.ai_provider_template ?? null
   };
 }
 
@@ -289,6 +314,8 @@ export async function clearAiProviderConfig(
       `UPDATE maintainers
        SET ai_base_url = NULL,
            ai_model = NULL,
+           ai_response_format = NULL,
+           ai_provider_template = NULL,
            ai_api_key_ciphertext = NULL,
            ai_api_key_nonce = NULL,
            ai_api_key_version = NULL,
@@ -309,7 +336,7 @@ async function findAiProviderRow(
 
   return database
     .prepare(
-      `SELECT ai_base_url, ai_model, ai_api_key_ciphertext, ai_api_key_nonce, ai_api_key_version
+      `SELECT ai_base_url, ai_model, ai_api_key_ciphertext, ai_api_key_nonce, ai_api_key_version, ai_response_format, ai_provider_template
        FROM maintainers
        WHERE id = ?`
     )
@@ -343,10 +370,12 @@ function hasAiProviderConfiguration(row: AiProviderRow): row is AiProviderRow & 
   return true;
 }
 
-export function normalizeAiProviderDetails(input: AiProviderStatus): AiProviderStatus {
+export function normalizeAiProviderDetails(input: Pick<AiProviderStatus, "baseUrl" | "model"> & Partial<Pick<AiProviderStatus, "responseFormat" | "templateId">>): AiProviderStatus {
   return {
     baseUrl: normalizeBaseUrl(input.baseUrl),
-    model: normalizeModel(input.model)
+    model: normalizeModel(input.model),
+    responseFormat: input.responseFormat ?? "openai_chat",
+    templateId: input.templateId ?? null
   };
 }
 

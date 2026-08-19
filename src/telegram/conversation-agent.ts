@@ -86,7 +86,7 @@ export async function handleConversationalTelegramMessage({
     await sendTelegramMessage({
       token,
       chatId,
-      text: "AI provider is not configured. Use /ai to connect one. Recommended: AgentRouter https://agentrouter.org/register?aff=LSWT",
+      text: "AI provider is not configured. Use /ai to connect one.",
       fetcher
     });
     return "conversation_provider_missing";
@@ -97,7 +97,7 @@ export async function handleConversationalTelegramMessage({
     await sendTelegramMessage({
       token,
       chatId,
-      text: "AI provider is not configured. Use /ai to connect one. Recommended: AgentRouter https://agentrouter.org/register?aff=LSWT",
+      text: "AI provider is not configured. Use /ai to connect one.",
       fetcher
     });
     return "conversation_provider_missing";
@@ -129,7 +129,7 @@ export async function handleConversationalTelegramMessage({
       providerStatus: error instanceof AiConversationProviderError ? error.status : null
     }));
     const reply = error instanceof AiConversationProviderError && error.status === 401
-      ? "The configured AI provider rejected its API key (401). No action was taken. Use /ai to reconnect the provider, then send your message again. Recommended: AgentRouter https://agentrouter.org/register?aff=LSWT"
+      ? "The configured AI provider rejected its API key (401). No action was taken. Use /ai to reconnect the provider, then send your message again."
       : error instanceof AiConversationProviderError
         ? "The configured AI provider could not process that request. No action was taken. Use /ai to check the provider settings, then try again."
         : error instanceof AiConversationResponseError
@@ -192,40 +192,26 @@ async function runConversationAgent(
     "Never infer destructive intent. Questions about a PR return no merge or close action.",
     "Actions are applied only after strict validation."
   ].join("\n");
-  const isAgentRouterRoot = provider.baseUrl === "https://agentrouter.org";
-  const endpoint = isAgentRouterRoot
-    ? new URL("https://agentrouter.org/v1/messages")
-    : new URL("chat/completions", provider.baseUrl.endsWith("/") ? provider.baseUrl : `${provider.baseUrl}/`);
-  const requestBody = isAgentRouterRoot
-    ? {
-        model: provider.model,
-        max_tokens: 1200,
-        system: systemPrompt,
-        messages: [{ role: "user", content: JSON.stringify(payload) }]
-      }
-    : {
-        model: provider.model,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: JSON.stringify(payload) }
-        ]
-      };
+  const endpoint = new URL("chat/completions", provider.baseUrl.endsWith("/") ? provider.baseUrl : `${provider.baseUrl}/`);
+  const requestBody = {
+    model: provider.model,
+    messages: [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: JSON.stringify(payload) }
+    ]
+  };
   const requestInit: RequestInit = {
     method: "POST",
     headers: {
       accept: "application/json",
       authorization: `Bearer ${provider.apiKey}`,
       "content-type": "application/json",
-      ...(isAgentRouterRoot ? { "anthropic-version": "2023-06-01" } : {}),
       "user-agent": "MergeKeeper/2"
     },
     body: JSON.stringify(requestBody)
   };
   let response = await httpFetcher(endpoint, requestInit);
-  if (!isAgentRouterRoot && (response.status === 404 || response.status === 405) && !new URL(provider.baseUrl).pathname.includes("/v1")) {
-    const versionedEndpoint = new URL("v1/chat/completions", provider.baseUrl.endsWith("/") ? provider.baseUrl : `${provider.baseUrl}/`);
-    response = await httpFetcher(versionedEndpoint, requestInit);
-  }
+  
   const body = await readJson(response);
   if (!response.ok) throw new AiConversationProviderError(response.status);
   return parseConversationResponse(body);

@@ -25,7 +25,6 @@ import {
   getTelegramInputSession
 } from "../db/telegram-input.ts";
 import {
-  AGENTROUTER_REFERRAL_URL,
   handleAiProviderTelegramCallback,
   handleAiProviderTelegramInput
 } from "./ai-provider.ts";
@@ -845,7 +844,7 @@ async function handleUnclaimedTelegramUser({
   await sendTelegramMessage({
     token,
     chatId,
-    text: `Connected to ${username}. Use /connect to link a GitHub installation. Use /ai to configure an AI provider. Recommended: AgentRouter ${AGENTROUTER_REFERRAL_URL}`,
+    text: `Connected to ${username}. Use /connect to link a GitHub installation. Use /ai to configure an AI provider.`,
     fetcher
   });
   return jsonResponse({ accepted: true, handled: "invite_claimed" }, 202);

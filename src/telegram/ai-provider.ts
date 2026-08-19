@@ -17,11 +17,7 @@ import {
   sendTelegramMessage,
   type TelegramReplyMarkup
 } from "./bot-api.ts";
-
-export const AGENTROUTER_REFERRAL_URL = "https://agentrouter.org/register?aff=LSWT";
-
-const AGENTROUTER_BASE_URL = "https://agentrouter.org";
-const AGENTROUTER_RECOMMENDED_MODEL = "gpt-5.6-sol";
+import { AI_PROVIDER_TEMPLATES, findAiProviderTemplate } from "../ai/provider-templates.ts";
 const AI_CALLBACK_PREFIX = "mk:ai:";
 
 type AiProviderTelegramEnv = Pick<
@@ -84,7 +80,9 @@ export async function handleAiProviderTelegramInput(
       baseUrl: setup.baseUrl,
       model: setup.model,
       apiKey: input.text,
-      encryptionKey: env.AI_CONFIG_ENCRYPTION_KEY
+      encryptionKey: env.AI_CONFIG_ENCRYPTION_KEY,
+      responseFormat: setup.responseFormat,
+      templateId: setup.templateId
     });
   } catch (error) {
     if (!(error instanceof TypeError)) {
@@ -155,12 +153,14 @@ export async function handleAiProviderTelegramCallback(
     return "ai_status";
   }
 
-  if (action === "agentrouter") {
+  if (action.startsWith("template:")) {
+    const template = findAiProviderTemplate(action.slice("template:".length));
+    if (template === null) throw new TypeError("Unsupported AI provider template");
     await clearTelegramInputSession(env.DB, maintainerId);
     const setup = await createAiProviderSetup(
       env.DB,
       maintainerId,
-      { baseUrl: AGENTROUTER_BASE_URL, model: AGENTROUTER_RECOMMENDED_MODEL },
+      { baseUrl: template.baseUrl, model: template.defaultModel, responseFormat: template.responseFormat, templateId: template.id },
       now
     );
     await editTelegramMessage({
@@ -235,13 +235,10 @@ async function handleAiCommand(
     return "ai_status";
   }
 
-  if (action === "agentrouter") {
-    return startAiSetup(
-      input,
-      env,
-      { baseUrl: AGENTROUTER_BASE_URL, model: AGENTROUTER_RECOMMENDED_MODEL },
-      fetcher
-    );
+  if (action.startsWith("template:")) {
+    const template = findAiProviderTemplate(action.slice("template:".length));
+    if (template === null) throw new TypeError("Unsupported AI provider template");
+    return startAiSetup(input, env, { baseUrl: template.baseUrl, model: template.defaultModel, responseFormat: template.responseFormat, templateId: template.id }, fetcher);
   }
 
   if (action === "cancel") {
@@ -296,7 +293,7 @@ async function handleAiCommand(
 async function startAiSetup(
   input: AiProviderTelegramInput,
   env: AiProviderTelegramEnv,
-  provider: { baseUrl: string; model: string },
+  provider: { baseUrl: string; model: string; responseFormat?: "openai_chat" | "anthropic_messages"; templateId?: string | null },
   fetcher?: typeof fetch
 ): Promise<"ai_setup_started"> {
   await clearTelegramInputSession(env.DB, input.maintainerId);
@@ -439,8 +436,7 @@ function aiMenuView(status: AiProviderStatus | null): {
         `Model: ${status.model}`
       ].join("\n");
   const inlineKeyboard: TelegramReplyMarkup["inline_keyboard"] = [
-    [{ text: "Use AgentRouter", callback_data: `${AI_CALLBACK_PREFIX}agentrouter` }],
-    [{ text: "Get AgentRouter API key", url: AGENTROUTER_REFERRAL_URL }],
+    ...AI_PROVIDER_TEMPLATES.map((template) => [{ text: template.name, callback_data: `${AI_CALLBACK_PREFIX}template:${template.id}` }]),
     [{ text: "Custom provider", callback_data: `${AI_CALLBACK_PREFIX}custom` }]
   ];
 
@@ -451,7 +447,7 @@ function aiMenuView(status: AiProviderStatus | null): {
   }
 
   return {
-    text: `${statusText}\n\nRecommended: AgentRouter with ${AGENTROUTER_RECOMMENDED_MODEL}.`,
+    text: `${statusText}\n\nChoose a provider template or configure a custom OpenAI-compatible endpoint.`,
     replyMarkup: { inline_keyboard: inlineKeyboard }
   };
 }
