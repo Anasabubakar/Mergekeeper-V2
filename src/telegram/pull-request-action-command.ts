@@ -4,6 +4,7 @@ export type PullRequestActionCommand =
       repository: string;
       pullRequestNumber: number;
       reviewOverride?: boolean;
+      mergeMethod?: "squash" | "merge";
     }
   | {
       kind: "comment";

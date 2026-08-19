@@ -48,6 +48,7 @@ type ConversationAction =
   | { kind: "prioritize"; repository: string; issueNumber: number }
   | { kind: "hold" | "release_hold"; repository: string; pullRequestNumber: number }
   | { kind: "status"; repository: string; pullRequestNumber: number }
+  | { kind: "merge_batch"; repository: string; pullRequestNumbers: number[]; reviewOverride?: boolean; mergeMethod?: "squash" | "merge" }
   | { kind: "assign"; repository: string; issueNumber: number; assigneeHandle: string }
   | {
       kind: "configure_repository";
@@ -57,7 +58,7 @@ type ConversationAction =
       reviewStrictness?: "standard" | "strict";
       customGuidance?: string | null;
     }
-  | { kind: "merge" | "close"; repository: string; pullRequestNumber: number; reviewOverride?: boolean }
+  | { kind: "merge" | "close"; repository: string; pullRequestNumber: number; reviewOverride?: boolean; mergeMethod?: "squash" | "merge" }
   | { kind: "comment"; repository: string; pullRequestNumber: number; body: string };
 
 interface ConversationResult {
@@ -203,7 +204,7 @@ async function runConversationAgent(
     "If required context is ambiguous, ask a clarifying question and return no actions.",
     "Merge, close, and comment actions are allowed only when the maintainer clearly requests them and supplies an unambiguous repository and PR.",
     'Reply naturally in plain text for ordinary conversation. When an explicit action is requested, you may instead return raw JSON without Markdown fences: {"reply":string,"actions":array}.',
-    'Allowed actions: scope {kind,repository,issueNumber,note}; prioritize {kind,repository,issueNumber}; hold/release_hold/status/merge/close {kind,repository,pullRequestNumber}; comment {kind,repository,pullRequestNumber,body}; assign {kind,repository,issueNumber,assigneeHandle}; configure_repository {kind,repository,mergePermission?,mergeMethod?,reviewStrictness?,customGuidance?}. For merge, set reviewOverride:true only when the maintainer explicitly says to merge without, bypass, or skip MergeKeeper review; never infer this from context.',
+    'Allowed actions: scope {kind,repository,issueNumber,note}; prioritize {kind,repository,issueNumber}; hold/release_hold/status/merge/close {kind,repository,pullRequestNumber}; merge_batch {kind,repository,pullRequestNumbers,mergeMethod?,reviewOverride?}; comment {kind,repository,pullRequestNumber,body}; assign {kind,repository,issueNumber,assigneeHandle}; configure_repository {kind,repository,mergePermission?,mergeMethod?,reviewStrictness?,customGuidance?}. For merge or merge_batch, set reviewOverride:true only when the maintainer explicitly says to merge without, bypass, skip, or override MergeKeeper review; never infer this from context. Use mergeMethod:"squash" when the maintainer asks to squash. Keep batch ranges to at most 20 PRs.',
     "For configure_repository, include only the settings the maintainer explicitly asks to change. Use customGuidance:null only when the maintainer explicitly asks to clear guidance.",
     "Never infer destructive intent. Questions about a PR return no merge or close action.",
     "Actions are applied only after strict validation."
@@ -314,6 +315,29 @@ async function applyActions({
         sourceRef: `repository_config:${repository.full_name}:${Date.now()}`
       });
       summaries.push(summary);
+    } else if (action.kind === "merge_batch") {
+      const results = [];
+      for (const pullRequestNumber of action.pullRequestNumbers) {
+        const result = await executePullRequestAction({
+          command: {
+            kind: "merge",
+            repository: repository.full_name,
+            pullRequestNumber,
+            ...(action.reviewOverride === true ? { reviewOverride: true } : {}),
+            ...(action.mergeMethod === undefined ? {} : { mergeMethod: action.mergeMethod })
+          },
+          database,
+          maintainerId,
+          chatId,
+          token: telegramToken,
+          githubAppId,
+          githubPrivateKey,
+          fetcher: githubFetcher,
+          telegramFetcher
+        });
+        results.push(`PR #${pullRequestNumber}: ${result.message}`);
+      }
+      summaries.push(`Batch merge results for ${repository.full_name}:\n${results.join("\n")}`);
     } else {
       const result = await executePullRequestAction({
         command: action.kind === "comment"
@@ -322,7 +346,8 @@ async function applyActions({
               kind: action.kind,
               repository: repository.full_name,
               pullRequestNumber: action.pullRequestNumber,
-              ...(action.kind === "merge" && action.reviewOverride === true ? { reviewOverride: true } : {})
+              ...(action.kind === "merge" && action.reviewOverride === true ? { reviewOverride: true } : {}),
+              ...(action.kind === "merge" && action.mergeMethod !== undefined ? { mergeMethod: action.mergeMethod } : {})
             },
         database,
         maintainerId,
@@ -367,12 +392,37 @@ function validateAction(value: unknown, allowReviewOverride = false): Conversati
   if (value.kind === "scope" && positive(value.issueNumber) && typeof value.note === "string" && value.note.length > 0 && value.note.length <= 3000) return { kind: "scope", repository: value.repository, issueNumber: value.issueNumber, note: value.note.trim() };
   if (value.kind === "prioritize" && positive(value.issueNumber)) return { kind: "prioritize", repository: value.repository, issueNumber: value.issueNumber };
   if ((value.kind === "hold" || value.kind === "release_hold" || value.kind === "status") && positive(value.pullRequestNumber)) return { kind: value.kind, repository: value.repository, pullRequestNumber: value.pullRequestNumber };
+  if (value.kind === "merge_batch" || (value.kind === "merge" && Array.isArray(value.pullRequestNumbers))) {
+    const pullRequestNumbers = Array.isArray(value.pullRequestNumbers) ? value.pullRequestNumbers : [];
+    const mergeMethod = value.mergeMethod === undefined ? undefined : value.mergeMethod;
+    if (pullRequestNumbers.length > 0 && pullRequestNumbers.length <= 20 && pullRequestNumbers.every(positive) && new Set(pullRequestNumbers).size === pullRequestNumbers.length && (mergeMethod === undefined || mergeMethod === "squash" || mergeMethod === "merge")) {
+      return {
+        kind: "merge_batch",
+        repository: value.repository,
+        pullRequestNumbers,
+        ...(allowReviewOverride ? { reviewOverride: true } : {}),
+        ...(mergeMethod === undefined ? {} : { mergeMethod })
+      };
+    }
+  }
   if ((value.kind === "merge" || value.kind === "close") && positive(value.pullRequestNumber)) return {
     kind: value.kind,
     repository: value.repository,
     pullRequestNumber: value.pullRequestNumber,
-    ...(value.kind === "merge" && allowReviewOverride ? { reviewOverride: true } : {})
+    ...(value.kind === "merge" && allowReviewOverride ? { reviewOverride: true } : {}),
+    ...(value.kind === "merge" && (value.mergeMethod === "squash" || value.mergeMethod === "merge") ? { mergeMethod: value.mergeMethod } : {})
   };
+  if (value.kind === "merge_batch" && Array.isArray(value.pullRequestNumbers) && value.pullRequestNumbers.length > 0 && value.pullRequestNumbers.length <= 20) {
+    const pullRequestNumbers = value.pullRequestNumbers;
+    if (pullRequestNumbers.every(positive) && new Set(pullRequestNumbers).size === pullRequestNumbers.length) {
+      return {
+        kind: "merge_batch",
+        repository: value.repository,
+        pullRequestNumbers,
+        ...(allowReviewOverride ? { reviewOverride: true } : {})
+      };
+    }
+  }
   if (value.kind === "comment" && positive(value.pullRequestNumber) && typeof value.body === "string" && value.body.trim().length > 0 && value.body.length <= 65_536) return { kind: "comment", repository: value.repository, pullRequestNumber: value.pullRequestNumber, body: value.body.trim() };
   if (value.kind === "assign" && positive(value.issueNumber) && typeof value.assigneeHandle === "string" && /^@?[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(value.assigneeHandle)) return { kind: "assign", repository: value.repository, issueNumber: value.issueNumber, assigneeHandle: value.assigneeHandle.replace(/^@/, "") };
   if (value.kind === "configure_repository") {
@@ -399,7 +449,8 @@ function positive(value: unknown): value is number { return typeof value === "nu
 
 function hasExplicitReviewOverride(value: string): boolean {
   return /\b(?:without|bypass(?:ing)?|skip(?:ping)?)\b[\s\S]{0,40}\breview\b/i.test(value)
-    || /\breview\b[\s\S]{0,40}\b(?:without|bypass(?:ing)?|skip(?:ping)?)\b/i.test(value);
+    || /\breview\b[\s\S]{0,40}\b(?:without|bypass(?:ing)?|skip(?:ping)?)\b/i.test(value)
+    || /\b(?:merge|review)\s+override\b/i.test(value);
 }
 function isRecord(value: unknown): value is Record<string, any> { return typeof value === "object" && value !== null && !Array.isArray(value); }
 

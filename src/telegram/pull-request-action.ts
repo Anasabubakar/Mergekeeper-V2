@@ -154,6 +154,7 @@ export async function executePullRequestAction({
       token,
       chatId,
       reviewOverride: command.reviewOverride === true,
+      mergeMethod: command.mergeMethod,
       fetcher,
       telegramFetcher
     });
@@ -183,6 +184,7 @@ async function handleMerge({
   token,
   chatId,
   reviewOverride,
+  mergeMethod,
   fetcher,
   telegramFetcher
 }: {
@@ -195,6 +197,7 @@ async function handleMerge({
   token: string;
   chatId: number;
   reviewOverride: boolean;
+  mergeMethod?: "squash" | "merge";
   fetcher?: typeof fetch;
   telegramFetcher?: typeof fetch;
 }): Promise<{
@@ -232,6 +235,8 @@ async function handleMerge({
     return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} has no linked issue.`);
   }
 
+  const selectedMergeMethod = mergeMethod ?? repository.merge_method;
+
   await sendTelegramMessage({
     token,
     chatId,
@@ -266,7 +271,7 @@ async function handleMerge({
     pullRequestNumber,
     token: installationToken,
     headSha: state.headSha,
-    mergeMethod: repository.merge_method,
+    mergeMethod: selectedMergeMethod,
     fetcher
   });
   if (!merge.merged) {
@@ -281,7 +286,7 @@ async function handleMerge({
       issueNumber: pullRequestNumber,
       token: installationToken,
       body: formatGitHubMergeComment({
-        mergeMethod: repository.merge_method,
+        mergeMethod: selectedMergeMethod,
         assignmentStatus: event?.assignment_status ?? null,
         linkedIssueNumber: event?.linked_issue_number ?? null,
         openerHandle: event?.opener_handle ?? "unknown"
@@ -293,7 +298,7 @@ async function handleMerge({
   }
   return {
     outcome: "pull_request_action_completed",
-    message: `Merged - ${repository.full_name} PR #${pullRequestNumber} (${repository.merge_method})${reviewOverride ? " with maintainer review override" : ""}.`
+    message: `Merged - ${repository.full_name} PR #${pullRequestNumber} (${selectedMergeMethod})${reviewOverride ? " with maintainer review override" : ""}.`
   };
 }
 
