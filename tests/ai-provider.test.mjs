@@ -67,16 +67,18 @@ test("stores only encrypted provider credentials for the requested maintainer", 
   });
 
   assert.deepEqual(configured, {
-    baseUrl: "https://agentrouter.org/v1",
+    baseUrl: "https://api.hcnsec.cn/v1",
     model: "gpt-5.6-sol"
   });
   const bindings = database.statements[0].bindings;
-  assert.deepEqual(bindings.slice(0, 2), ["https://agentrouter.org/v1", "gpt-5.6-sol"]);
+  assert.deepEqual(bindings.slice(0, 2), ["https://api.hcnsec.cn/v1", "gpt-5.6-sol"]);
   assert.equal(bindings.includes(providerApiKey), false);
-  assert.match(bindings[2], /^[A-Za-z0-9_-]+$/);
-  assert.match(bindings[3], /^[A-Za-z0-9_-]{16}$/);
-  assert.equal(bindings[4], 1);
-  assert.equal(bindings[5], 7);
+  assert.equal(bindings[2], "openai_chat");
+  assert.equal(bindings[3], null);
+  assert.match(bindings[4], /^[A-Za-z0-9_-]+$/);
+  assert.match(bindings[5], /^[A-Za-z0-9_-]{16}$/);
+  assert.equal(bindings[6], 1);
+  assert.equal(bindings[7], 7);
 });
 
 test("loads, reports, and clears a complete tenant-scoped provider configuration", async () => {
@@ -95,12 +97,16 @@ test("loads, reports, and clears a complete tenant-scoped provider configuration
 
   assert.deepEqual(await getAiProviderStatus(database, 7), {
     baseUrl: "https://api.hcnsec.cn/v1",
-    model: "gpt-5.6-sol"
+    model: "gpt-5.6-sol",
+    responseFormat: "openai_chat",
+    templateId: null
   });
   assert.deepEqual(await loadAiProviderConfig(database, 7, encryptionKey), {
     baseUrl: "https://api.hcnsec.cn/v1",
     model: "gpt-5.6-sol",
-    apiKey: providerApiKey
+    apiKey: providerApiKey,
+    responseFormat: "openai_chat",
+    templateId: null
   });
   assert.equal(await clearAiProviderConfig(database, 7), true);
   assert.deepEqual(database.statements[2].bindings, [7]);
@@ -143,7 +149,7 @@ test("creates, reads, and clears a ten-minute provider setup session", async () 
     ),
     {
       stage: "api_key",
-      baseUrl: "https://agentrouter.org/v1",
+      baseUrl: "https://api.hcnsec.cn/v1",
       model: "gpt-5.6-sol",
       expiresAt: "2026-08-16T12:10:00.000Z"
     }
@@ -152,12 +158,16 @@ test("creates, reads, and clears a ten-minute provider setup session", async () 
     7,
     "https://api.hcnsec.cn/v1",
     "gpt-5.6-sol",
+    "openai_chat",
+    null,
     "2026-08-16T12:10:00.000Z"
   ]);
   assert.deepEqual(await findActiveAiProviderSetup(database, 7, now), {
     stage: "api_key",
     baseUrl: "https://api.hcnsec.cn/v1",
     model: "gpt-5.6-sol",
+    responseFormat: "openai_chat",
+    templateId: null,
     expiresAt: "2026-08-16T12:10:00.000Z"
   });
   assert.deepEqual(database.statements[1].bindings, [7, "2026-08-16T12:00:00.000Z"]);

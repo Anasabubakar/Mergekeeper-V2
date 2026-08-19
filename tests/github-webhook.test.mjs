@@ -336,7 +336,7 @@ test("validates one linked issue, persists assignment state, and sends the new-P
     { id: 23 },
     null,
     {
-      ai_base_url: "https://agentrouter.org/v1",
+      ai_base_url: "https://api.example.test/v1",
       ai_model: "gpt-5.6-sol",
       ai_api_key_ciphertext: encryptedProviderKey.ciphertext,
       ai_api_key_nonce: encryptedProviderKey.nonce,
@@ -1015,7 +1015,7 @@ function reviewDatabaseResults(encryptedProviderKey) {
     { id: 23 },
     null,
     {
-      ai_base_url: "https://agentrouter.org/v1",
+      ai_base_url: "https://api.example.test/v1",
       ai_model: "gpt-5.6-sol",
       ai_api_key_ciphertext: encryptedProviderKey.ciphertext,
       ai_api_key_nonce: encryptedProviderKey.nonce,

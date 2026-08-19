@@ -6,7 +6,7 @@ import { encryptProviderApiKey } from "../src/ai/provider-credentials.ts";
 
 const provider = {
   apiKey: "sk-conversation-test",
-  baseUrl: "https://agentrouter.org/v1",
+  baseUrl: "https://api.example.test/v1",
   model: "gpt-5.6-sol"
 };
 const encryptionKey = Buffer.from("a".repeat(32)).toString("base64url");
@@ -148,24 +148,26 @@ test("accepts text content arrays from OpenAI-compatible providers", async () =>
   assert.match(messages.at(-1).body.text, /review, explain, hold/);
 });
 
-test("uses AgentRouter root URL with its Anthropic-compatible messages endpoint", async () => {
+test("uses an explicitly configured Anthropic messages endpoint", async () => {
   const messages = [];
-  const agentRouterProvider = {
-    apiKey: "sk-agentrouter-test",
-    baseUrl: "https://agentrouter.org",
+  const anthropicProvider = {
+    apiKey: "sk-anthropic-test",
+    baseUrl: "https://api.example.test",
     model: "gpt-5.6-sol"
   };
-  const agentRouterKey = await encryptProviderApiKey(agentRouterProvider.apiKey, {
+  const anthropicKey = await encryptProviderApiKey(anthropicProvider.apiKey, {
     maintainerId: 1,
     encryptionKey
   });
   const database = createDatabase({
     firstResults: [{
-      ai_base_url: agentRouterProvider.baseUrl,
-      ai_model: agentRouterProvider.model,
-      ai_api_key_ciphertext: agentRouterKey.ciphertext,
-      ai_api_key_nonce: agentRouterKey.nonce,
-      ai_api_key_version: agentRouterKey.version
+      ai_base_url: anthropicProvider.baseUrl,
+      ai_model: anthropicProvider.model,
+      ai_response_format: "anthropic_messages",
+      ai_provider_template: null,
+      ai_api_key_ciphertext: anthropicKey.ciphertext,
+      ai_api_key_nonce: anthropicKey.nonce,
+      ai_api_key_version: anthropicKey.version
     }, null],
     allResults: [result({ results: [repositoryRow()] }), result({ results: [] }), result({ results: [] }), result({ results: [] })]
   });
@@ -183,18 +185,18 @@ test("uses AgentRouter root URL with its Anthropic-compatible messages endpoint"
       if (request.url.includes("api.telegram.org")) {
         return Response.json({ ok: true, result: { message_id: 1 } });
       }
-      return Response.json({ content: [{ type: "text", text: "Hello from AgentRouter." }] });
+      return Response.json({ content: [{ type: "text", text: "Hello from the provider." }] });
     }
   });
 
   assert.equal(handled, "conversation_replied");
-  assert.equal(messages[0].url, "https://agentrouter.org/v1/messages");
-  assert.equal(messages[0].body.model, agentRouterProvider.model);
+  assert.equal(messages[0].url, "https://api.example.test/messages");
+  assert.equal(messages[0].body.model, anthropicProvider.model);
   assert.equal(messages[0].body.messages[0].role, "user");
-  assert.match(messages.at(-1).body.text, /Hello from AgentRouter/);
+  assert.match(messages.at(-1).body.text, /Hello from the provider/);
 });
 
-test("tries a versioned OpenAI endpoint when a provider host omits /v1", async () => {
+test("does not guess a versioned endpoint for a custom provider", async () => {
   const messages = [];
   const customProvider = {
     apiKey: "sk-custom-test",
@@ -232,8 +234,8 @@ test("tries a versioned OpenAI endpoint when a provider host omits /v1", async (
     }
   });
 
-  assert.equal(handled, "conversation_replied");
-  assert.deepEqual(messages.slice(0, 2), ["https://api.example.test/chat/completions", "https://api.example.test/v1/chat/completions"]);
+  assert.equal(handled, "conversation_failed");
+  assert.deepEqual(messages.slice(0, 1), ["https://api.example.test/chat/completions"]);
 });
 
 test("applies natural-language repository configuration actions", async () => {

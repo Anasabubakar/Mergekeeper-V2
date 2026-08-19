@@ -5,7 +5,7 @@ import { AiProviderError, reviewPullRequest } from "../src/review/llm-review.ts"
 
 const provider = {
   apiKey: "sk-test-provider-key",
-  baseUrl: "https://agentrouter.org/v1",
+  baseUrl: "https://api.example.test/v1",
   model: "gpt-5.6-sol"
 };
 
@@ -60,7 +60,7 @@ test("calls an OpenAI-compatible chat completions endpoint and validates a clean
     summary: "The change matches the issue and includes coverage.",
     findings: []
   });
-  assert.equal(capturedRequest.url, "https://agentrouter.org/v1/chat/completions");
+  assert.equal(capturedRequest.url, "https://api.example.test/v1/chat/completions");
   assert.equal(capturedRequest.method, "POST");
   assert.equal(capturedRequest.headers.get("authorization"), "Bearer sk-test-provider-key");
   const requestBody = await capturedRequest.json();

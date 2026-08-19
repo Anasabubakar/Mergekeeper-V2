@@ -270,7 +270,7 @@ test("claims a valid invite and authorizes the Telegram user", async () => {
   assert.deepEqual(await response.json(), { accepted: true, handled: "invite_claimed" });
   assert.equal(
     messages[0].text,
-    "Connected to MergeKeeperBot. Use /connect to link a GitHub installation. Use /ai to configure an AI provider. Recommended: AgentRouter https://agentrouter.org/register?aff=LSWT"
+    "Connected to MergeKeeperBot. Use /connect to link a GitHub installation. Use /ai to configure an AI provider."
   );
 });
 
@@ -667,7 +667,7 @@ test("reports when an unqualified assignment has no active repository", async ()
   assert.equal(messages[0].text, "Repository not connected — no active repositories");
 });
 
-test("recommends AgentRouter when AI provider configuration is missing", async () => {
+test("shows provider templates when AI provider configuration is missing", async () => {
   const messages = [];
   const response = await handleTelegramWebhook(
     createRequest(createUpdate(6276900263, "/ai")),
@@ -679,11 +679,7 @@ test("recommends AgentRouter when AI provider configuration is missing", async (
   assert.deepEqual(await response.json(), { accepted: true, handled: "ai_status" });
   assert.match(messages[0].text, /AI provider - not configured/);
   assert.deepEqual(messages[0].reply_markup.inline_keyboard, [
-    [{ text: "Use AgentRouter", callback_data: "mk:ai:agentrouter" }],
-    [{
-      text: "Get AgentRouter API key",
-      url: "https://agentrouter.org/register?aff=LSWT"
-    }],
+    [{ text: "HCNSEC DeepSeek", callback_data: "mk:ai:template:hcnsec-deepseek" }],
     [{ text: "Custom provider", callback_data: "mk:ai:custom" }]
   ]);
 });
@@ -702,11 +698,11 @@ test("opens AI provider settings from the help menu button", async () => {
   assert.match(messages[1].text, /AI provider - not configured/);
 });
 
-test("starts AgentRouter setup from the clickable AI menu", async () => {
+test("starts a provider template setup from the clickable AI menu", async () => {
   const database = createDatabase({ firstResults: [rootMaintainer] });
   const messages = [];
   const response = await handleTelegramWebhook(
-    createRequest(createCallbackUpdate(6276900263, "mk:ai:agentrouter")),
+    createRequest(createCallbackUpdate(6276900263, "mk:ai:template:hcnsec-deepseek")),
     { ...env, DB: database },
     {
       now: new Date("2026-08-16T12:00:00.000Z"),
@@ -918,11 +914,11 @@ test("clears AI credentials from the clickable provider menu", async () => {
   );
 });
 
-test("starts the recommended AgentRouter setup session", async () => {
+test("starts the HCNSEC template setup session", async () => {
   const database = createDatabase({ firstResults: [rootMaintainer] });
   const messages = [];
   const response = await handleTelegramWebhook(
-    createRequest(createUpdate(6276900263, "/ai agentrouter")),
+    createRequest(createUpdate(6276900263, "/ai template:hcnsec-deepseek")),
     { ...env, DB: database },
     {
       now: new Date("2026-08-16T12:00:00.000Z"),
@@ -937,8 +933,10 @@ test("starts the recommended AgentRouter setup session", async () => {
   );
   assert.deepEqual(setupInsert.bindings, [
     1,
-    "https://agentrouter.org",
-    "gpt-5.6-sol",
+    "https://api.hcnsec.cn/v1",
+    "DeepSeek-V4-Pro",
+    "openai_chat",
+    "hcnsec-deepseek",
     "2026-08-16T12:10:00.000Z"
   ]);
   assert.match(messages[0].text, /awaiting API key/);
@@ -950,8 +948,8 @@ test("encrypts a pending AI key and deletes its Telegram message", async () => {
       rootMaintainer,
       {
         stage: "api_key",
-        base_url: "https://agentrouter.org",
-        model: "gpt-5.6-sol",
+        base_url: "https://api.hcnsec.cn/v1",
+        model: "DeepSeek-V4-Pro",
         expires_at: "2026-08-16T12:10:00.000Z"
       }
     ]
@@ -976,7 +974,7 @@ test("encrypts a pending AI key and deletes its Telegram message", async () => {
     { chat_id: 6276900263, message_id: 123 }
   );
   assert.equal(messages[1].method, "sendMessage");
-  assert.match(messages[1].text, /Model: gpt-5\.6-sol/);
+  assert.match(messages[1].text, /Model: DeepSeek-V4-Pro/);
 });
 
 test("rejects malformed JSON after authenticating the request", async () => {
