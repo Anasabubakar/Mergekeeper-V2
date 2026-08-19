@@ -679,6 +679,8 @@ test("shows provider templates when AI provider configuration is missing", async
   assert.deepEqual(await response.json(), { accepted: true, handled: "ai_status" });
   assert.match(messages[0].text, /AI provider - not configured/);
   assert.deepEqual(messages[0].reply_markup.inline_keyboard, [
+    [{ text: "Groq", callback_data: "mk:ai:template:groq" }],
+    [{ text: "Google Gemini", callback_data: "mk:ai:template:google-gemini" }],
     [{ text: "HCNSEC DeepSeek", callback_data: "mk:ai:template:hcnsec-deepseek" }],
     [{ text: "Custom provider", callback_data: "mk:ai:custom" }]
   ]);
@@ -713,7 +715,7 @@ test("starts a provider template setup from the clickable AI menu", async () => 
   assert.deepEqual(await response.json(), { accepted: true, handled: "ai_setup_started" });
   assert.equal(messages[0].method, "answerCallbackQuery");
   assert.equal(messages[1].method, "editMessageText");
-  assert.match(messages[1].text, /awaiting API key/);
+  assert.match(messages[1].text, /choose model/);
   assert.equal(
     messages[1].reply_markup.inline_keyboard[0][0].callback_data,
     "mk:ai:cancel"
@@ -934,12 +936,39 @@ test("starts the HCNSEC template setup session", async () => {
   assert.deepEqual(setupInsert.bindings, [
     1,
     "https://api.hcnsec.cn/v1",
-    "DeepSeek-V4-Pro",
     "openai_chat",
     "hcnsec-deepseek",
     "2026-08-16T12:10:00.000Z"
   ]);
-  assert.match(messages[0].text, /awaiting API key/);
+  assert.match(messages[0].text, /Example model: DeepSeek-V4-Pro/);
+  assert.match(messages[0].text, /Send the model name/);
+});
+
+test("lets a Groq maintainer choose the model before entering the API key", async () => {
+  const database = createDatabase({ firstResults: [rootMaintainer] });
+  const messages = [];
+  const response = await handleTelegramWebhook(
+    createRequest(createCallbackUpdate(6276900263, "mk:ai:template:groq")),
+    { ...env, DB: database },
+    {
+      now: new Date("2026-08-16T12:00:00.000Z"),
+      telegramFetcher: createTelegramFetcher(messages)
+    }
+  );
+
+  assert.deepEqual(await response.json(), { accepted: true, handled: "ai_setup_started" });
+  const setupInsert = database.statements.find((statement) =>
+    statement.sql.includes("INSERT INTO ai_provider_setup_sessions")
+  );
+  assert.deepEqual(setupInsert.bindings, [
+    1,
+    "https://api.groq.com/openai/v1",
+    "openai_chat",
+    "groq",
+    "2026-08-16T12:10:00.000Z"
+  ]);
+  assert.match(messages[1].text, /Example model: llama-3.3-70b-versatile/);
+  assert.match(messages[1].text, /Send the model name/);
 });
 
 test("encrypts a pending AI key and deletes its Telegram message", async () => {

@@ -123,6 +123,38 @@ export async function createAiProviderSetup(
   return { stage: "api_key", baseUrl, model, ...(responseFormat === "openai_chat" && templateId === null ? {} : { responseFormat, templateId }), expiresAt };
 }
 
+export async function createAiProviderTemplateSetup(
+  database: D1Database,
+  maintainerId: number,
+  input: Pick<AiProviderStatus, "baseUrl"> & Partial<Pick<AiProviderStatus, "responseFormat" | "templateId">>,
+  now = new Date()
+): Promise<Extract<AiProviderSetupSession, { stage: "model" }>> {
+  assertMaintainerId(maintainerId);
+  assertValidDate(now);
+  const baseUrl = normalizeBaseUrl(input.baseUrl);
+  const responseFormat = input.responseFormat ?? "openai_chat";
+  const templateId = input.templateId ?? null;
+  const expiresAt = new Date(now.getTime() + AI_PROVIDER_SETUP_TTL_MS).toISOString();
+
+  await database
+    .prepare(
+      `INSERT INTO ai_provider_setup_sessions (maintainer_id, stage, base_url, model, response_format, template_id, expires_at)
+       VALUES (?, 'model', ?, NULL, ?, ?, ?)
+       ON CONFLICT (maintainer_id) DO UPDATE SET
+         stage = excluded.stage,
+         base_url = excluded.base_url,
+         model = NULL,
+         response_format = excluded.response_format,
+         template_id = excluded.template_id,
+         expires_at = excluded.expires_at,
+         updated_at = CURRENT_TIMESTAMP`
+    )
+    .bind(maintainerId, baseUrl, responseFormat, templateId, expiresAt)
+    .run();
+
+  return { stage: "model", baseUrl, model: null, expiresAt };
+}
+
 export async function createCustomAiProviderSetup(
   database: D1Database,
   maintainerId: number,

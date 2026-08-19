@@ -3,6 +3,7 @@ import {
   clearAiProviderSetup,
   configureAiProvider,
   createAiProviderSetup,
+  createAiProviderTemplateSetup,
   createCustomAiProviderSetup,
   findActiveAiProviderSetup,
   getAiProviderStatus,
@@ -157,17 +158,17 @@ export async function handleAiProviderTelegramCallback(
     const template = findAiProviderTemplate(action.slice("template:".length));
     if (template === null) throw new TypeError("Unsupported AI provider template");
     await clearTelegramInputSession(env.DB, maintainerId);
-    const setup = await createAiProviderSetup(
+    const setup = await createAiProviderTemplateSetup(
       env.DB,
       maintainerId,
-      { baseUrl: template.baseUrl, model: template.defaultModel, responseFormat: template.responseFormat, templateId: template.id },
+      { baseUrl: template.baseUrl, responseFormat: template.responseFormat, templateId: template.id },
       now
     );
     await editTelegramMessage({
       token: env.TELEGRAM_BOT_TOKEN,
       chatId,
       messageId,
-      ...awaitingApiKeyView(setup.baseUrl, setup.model),
+      ...awaitingModelView(setup.baseUrl, template.defaultModel),
       fetcher
     });
     return "ai_setup_started";
@@ -238,7 +239,7 @@ async function handleAiCommand(
   if (action.startsWith("template:")) {
     const template = findAiProviderTemplate(action.slice("template:".length));
     if (template === null) throw new TypeError("Unsupported AI provider template");
-    return startAiSetup(input, env, { baseUrl: template.baseUrl, model: template.defaultModel, responseFormat: template.responseFormat, templateId: template.id }, fetcher);
+    return startAiTemplateSetup(input, env, template, fetcher);
   }
 
   if (action === "cancel") {
@@ -303,6 +304,28 @@ async function startAiSetup(
     token: env.TELEGRAM_BOT_TOKEN,
     chatId: input.chatId,
     ...awaitingApiKeyView(setup.baseUrl, setup.model),
+    fetcher
+  });
+  return "ai_setup_started";
+}
+
+async function startAiTemplateSetup(
+  input: AiProviderTelegramInput,
+  env: AiProviderTelegramEnv,
+  template: { baseUrl: string; defaultModel: string; responseFormat: "openai_chat" | "anthropic_messages"; id: string; name: string },
+  fetcher?: typeof fetch
+): Promise<"ai_setup_started"> {
+  await clearTelegramInputSession(env.DB, input.maintainerId);
+  const setup = await createAiProviderTemplateSetup(
+    env.DB,
+    input.maintainerId,
+    { baseUrl: template.baseUrl, responseFormat: template.responseFormat, templateId: template.id },
+    input.now
+  );
+  await sendTelegramMessage({
+    token: env.TELEGRAM_BOT_TOKEN,
+    chatId: input.chatId,
+    ...awaitingModelView(setup.baseUrl, template.defaultModel, template.name),
     fetcher
   });
   return "ai_setup_started";
@@ -464,6 +487,23 @@ function awaitingApiKeyView(baseUrl: string, model: string): {
       "",
       "Send only the API key in your next message within 10 minutes.",
       "MergeKeeper will encrypt it and delete that message."
+    ].join("\n"),
+    replyMarkup: cancelSetupMarkup()
+  };
+}
+
+function awaitingModelView(baseUrl: string, exampleModel: string, providerName = "AI provider"): {
+  text: string;
+  replyMarkup: TelegramReplyMarkup;
+} {
+  return {
+    text: [
+      `${providerName} setup - choose model`,
+      `Base URL: ${baseUrl}`,
+      `Example model: ${exampleModel}`,
+      "",
+      "Send the model name in your next message.",
+      "Then MergeKeeper will ask for the API key."
     ].join("\n"),
     replyMarkup: cancelSetupMarkup()
   };

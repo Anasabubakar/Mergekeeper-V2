@@ -18,12 +18,12 @@ Each maintainer configures an isolated OpenAI-compatible provider through their 
 Use these Telegram commands:
 
 - `/ai` or `/ai status` - show the current provider configuration and setup help
-- `/ai` - choose a provider template or configure a custom OpenAI-compatible endpoint
+- `/ai` - choose Groq, Google Gemini, HCNSEC, or configure a custom provider
 - `/ai set <https-base-url> <model>` - configure another OpenAI-compatible endpoint
 - `/ai cancel` - cancel an active API-key setup session
 - `/ai clear` - remove the stored provider configuration
 
-After choosing a template or `/ai set`, send only the API key in the next Telegram message within 10 minutes. MergeKeeper encrypts the key at rest and asks Telegram to delete the credential message after storage.
+After choosing a template, send the model name you want to use, then send only the API key when prompted. For `/ai set`, the model is included in the command. MergeKeeper encrypts the key at rest and asks Telegram to delete the credential message after storage.
 
 ## Local development
 
