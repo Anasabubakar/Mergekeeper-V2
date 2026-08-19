@@ -201,7 +201,7 @@ async function runConversationAgent(
     "You may propose validated actions, but never invent a repository, issue, PR, assignee, or setting.",
     "If required context is ambiguous, ask a clarifying question and return no actions.",
     "Merge, close, and comment actions are allowed only when the maintainer clearly requests them and supplies an unambiguous repository and PR.",
-    'Reply naturally in plain text for ordinary conversation. When an explicit action is requested, you may instead return JSON: {"reply":string,"actions":array}.',
+    'Reply naturally in plain text for ordinary conversation. When an explicit action is requested, you may instead return raw JSON without Markdown fences: {"reply":string,"actions":array}.',
     'Allowed actions: scope {kind,repository,issueNumber,note}; prioritize {kind,repository,issueNumber}; hold/release_hold/status/merge/close {kind,repository,pullRequestNumber}; comment {kind,repository,pullRequestNumber,body}; assign {kind,repository,issueNumber,assigneeHandle}; configure_repository {kind,repository,mergePermission?,mergeMethod?,reviewStrictness?,customGuidance?}.',
     "For configure_repository, include only the settings the maintainer explicitly asks to change. Use customGuidance:null only when the maintainer explicitly asks to clear guidance.",
     "Never infer destructive intent. Questions about a PR return no merge or close action.",
@@ -403,8 +403,12 @@ async function readJson(response: Response, responseFormat: "openai_chat" | "ant
 }
 
 function parseJsonObject(value: string): Record<string, unknown> | null {
+  const trimmed = value.trim();
+  const fenced = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmed);
+  const candidate = fenced?.[1]?.trim() ?? trimmed;
+
   try {
-    const parsed: unknown = JSON.parse(value);
+    const parsed: unknown = JSON.parse(candidate);
     return isRecord(parsed) ? parsed : null;
   } catch {
     return null;

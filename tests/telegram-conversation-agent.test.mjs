@@ -120,6 +120,50 @@ test("returns an ordinary natural-language reply without requiring action JSON",
   assert.equal(database.statements.some((statement) => statement.sql.includes("INSERT INTO telegram_conversations")), true);
 });
 
+test("applies a validated action returned in a JSON code fence", async () => {
+  const messages = [];
+  const database = createDatabase({
+    firstResults: [providerRow(), null],
+    allResults: [
+      result({ results: [repositoryRow()] }),
+      result({ results: [] }),
+      result({ results: [] }),
+      result({ results: [] }),
+      result({ results: [repositoryRow()] })
+    ]
+  });
+
+  const handled = await handleConversationalTelegramMessage({
+    database,
+    maintainerId: 1,
+    encryptionKey,
+    text: "Hold example-org/example-repo PR 73.",
+    chatId: 6276900263,
+    token: "123:test",
+    fetcher: async (input, init) => {
+      const request = new Request(input, init);
+      messages.push({ url: request.url, body: await request.json() });
+      if (request.url.includes("api.telegram.org")) return telegramResponse(request);
+      return Response.json({
+        choices: [{ message: { content: `\`\`\`json
+{
+  "reply": "I applied the hold.",
+  "actions": [{
+    "kind": "hold",
+    "repository": "example-org/example-repo",
+    "pullRequestNumber": 73
+  }]
+}
+\`\`\`` } }]
+      });
+    }
+  });
+
+  assert.equal(handled, "conversation_replied");
+  assert.equal(database.statements.some((statement) => statement.sql.includes("INSERT INTO pull_request_controls")), true);
+  assert.match(messages.at(-1).body.text, /Held example-org\/example-repo PR #73/);
+});
+
 test("accepts text content arrays from OpenAI-compatible providers", async () => {
   const messages = [];
   const database = createDatabase({
