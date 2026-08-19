@@ -60,7 +60,7 @@ test("stores only encrypted provider credentials for the requested maintainer", 
   const database = createDatabase({ runResults: [result({ changes: 1 })] });
 
   const configured = await configureAiProvider(database, 7, {
-    baseUrl: "https://agentrouter.org/v1/",
+    baseUrl: "https://api.hcnsec.cn/v1/",
     model: "gpt-5.6-sol",
     apiKey: providerApiKey,
     encryptionKey
@@ -82,7 +82,7 @@ test("stores only encrypted provider credentials for the requested maintainer", 
 test("loads, reports, and clears a complete tenant-scoped provider configuration", async () => {
   const encrypted = await encryptProviderApiKey(providerApiKey, { maintainerId: 7, encryptionKey });
   const storedRow = {
-    ai_base_url: "https://agentrouter.org/v1",
+    ai_base_url: "https://api.hcnsec.cn/v1",
     ai_model: "gpt-5.6-sol",
     ai_api_key_ciphertext: encrypted.ciphertext,
     ai_api_key_nonce: encrypted.nonce,
@@ -94,11 +94,11 @@ test("loads, reports, and clears a complete tenant-scoped provider configuration
   });
 
   assert.deepEqual(await getAiProviderStatus(database, 7), {
-    baseUrl: "https://agentrouter.org/v1",
+    baseUrl: "https://api.hcnsec.cn/v1",
     model: "gpt-5.6-sol"
   });
   assert.deepEqual(await loadAiProviderConfig(database, 7, encryptionKey), {
-    baseUrl: "https://agentrouter.org/v1",
+    baseUrl: "https://api.hcnsec.cn/v1",
     model: "gpt-5.6-sol",
     apiKey: providerApiKey
   });
@@ -126,7 +126,7 @@ test("creates, reads, and clears a ten-minute provider setup session", async () 
     firstResults: [
       {
         stage: "api_key",
-        base_url: "https://agentrouter.org/v1",
+        base_url: "https://api.hcnsec.cn/v1",
         model: "gpt-5.6-sol",
         expires_at: "2026-08-16T12:10:00.000Z"
       }
@@ -138,7 +138,7 @@ test("creates, reads, and clears a ten-minute provider setup session", async () 
     await createAiProviderSetup(
       database,
       7,
-      { baseUrl: "https://agentrouter.org/v1/", model: "gpt-5.6-sol" },
+      { baseUrl: "https://api.hcnsec.cn/v1/", model: "gpt-5.6-sol" },
       now
     ),
     {
@@ -150,13 +150,13 @@ test("creates, reads, and clears a ten-minute provider setup session", async () 
   );
   assert.deepEqual(database.statements[0].bindings, [
     7,
-    "https://agentrouter.org/v1",
+    "https://api.hcnsec.cn/v1",
     "gpt-5.6-sol",
     "2026-08-16T12:10:00.000Z"
   ]);
   assert.deepEqual(await findActiveAiProviderSetup(database, 7, now), {
     stage: "api_key",
-    baseUrl: "https://agentrouter.org/v1",
+    baseUrl: "https://api.hcnsec.cn/v1",
     model: "gpt-5.6-sol",
     expiresAt: "2026-08-16T12:10:00.000Z"
   });

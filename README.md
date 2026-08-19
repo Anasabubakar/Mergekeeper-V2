@@ -18,14 +18,12 @@ Each maintainer configures an isolated OpenAI-compatible provider through their 
 Use these Telegram commands:
 
 - `/ai` or `/ai status` - show the current provider configuration and setup help
-- `/ai agentrouter` - configure the recommended AgentRouter base URL and model
+- `/ai` - choose a provider template or configure a custom OpenAI-compatible endpoint
 - `/ai set <https-base-url> <model>` - configure another OpenAI-compatible endpoint
 - `/ai cancel` - cancel an active API-key setup session
 - `/ai clear` - remove the stored provider configuration
 
-After `/ai agentrouter` or `/ai set`, send only the API key in the next Telegram message within 10 minutes. MergeKeeper encrypts the key at rest and asks Telegram to delete the credential message after storage.
-
-AgentRouter is the recommended starting point: [create an AgentRouter account](https://agentrouter.org/register?aff=LSWT).
+After choosing a template or `/ai set`, send only the API key in the next Telegram message within 10 minutes. MergeKeeper encrypts the key at rest and asks Telegram to delete the credential message after storage.
 
 ## Local development
 

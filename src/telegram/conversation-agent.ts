@@ -16,6 +16,7 @@ import {
 import { loadAiProviderConfig, type AiProviderConfig } from "../db/ai-provider.ts";
 import { sendTelegramMessage } from "./bot-api.ts";
 import { executePullRequestAction } from "./pull-request-action.ts";
+import { extractProviderText } from "../ai/provider-response.ts";
 
 const MAX_RESPONSE_BYTES = 512 * 1024;
 const MAX_REPLY_LENGTH = 4000;
@@ -192,27 +193,27 @@ async function runConversationAgent(
     "Never infer destructive intent. Questions about a PR return no merge or close action.",
     "Actions are applied only after strict validation."
   ].join("\n");
-  const endpoint = new URL("chat/completions", provider.baseUrl.endsWith("/") ? provider.baseUrl : `${provider.baseUrl}/`);
-  const requestBody = {
-    model: provider.model,
-    messages: [
-      { role: "system", content: systemPrompt },
-      { role: "user", content: JSON.stringify(payload) }
-    ]
-  };
+  const responseFormat = provider.responseFormat ?? "openai_chat";
+  const endpoint = responseFormat === "anthropic_messages"
+    ? new URL("messages", provider.baseUrl.endsWith("/") ? provider.baseUrl : `${provider.baseUrl}/`)
+    : new URL("chat/completions", provider.baseUrl.endsWith("/") ? provider.baseUrl : `${provider.baseUrl}/`);
+  const requestBody = responseFormat === "anthropic_messages"
+    ? { model: provider.model, max_tokens: 1200, system: systemPrompt, messages: [{ role: "user", content: JSON.stringify(payload) }] }
+    : { model: provider.model, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: JSON.stringify(payload) }] };
   const requestInit: RequestInit = {
     method: "POST",
     headers: {
       accept: "application/json",
       authorization: `Bearer ${provider.apiKey}`,
       "content-type": "application/json",
+      ...(responseFormat === "anthropic_messages" ? { "anthropic-version": "2023-06-01" } : {}),
       "user-agent": "MergeKeeper/2"
     },
     body: JSON.stringify(requestBody)
   };
   let response = await httpFetcher(endpoint, requestInit);
   
-  const body = await readJson(response);
+  const body = await readJson(response, responseFormat);
   if (!response.ok) throw new AiConversationProviderError(response.status);
   return parseConversationResponse(body);
 }
@@ -361,39 +362,12 @@ function validateAction(value: unknown): ConversationAction {
 function positive(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value > 0; }
 function isRecord(value: unknown): value is Record<string, any> { return typeof value === "object" && value !== null && !Array.isArray(value); }
 
-async function readJson(response: Response): Promise<string | null> {
+async function readJson(response: Response, responseFormat: "openai_chat" | "anthropic_messages"): Promise<string | null> {
   const body = await readBoundedBody(response, MAX_RESPONSE_BYTES);
   try {
     const parsed: unknown = JSON.parse(new TextDecoder().decode(body));
     if (!isRecord(parsed)) return null;
-    const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
-    const message = isRecord(choices[0]) && isRecord(choices[0].message) ? choices[0].message : null;
-    const firstChoice = isRecord(choices[0]) ? choices[0] : null;
-    const content = message?.content ?? parsed.content;
-    if (typeof content === "string" && content.length > 0) {
-      return content;
-    }
-    if (Array.isArray(content)) {
-      const text = content
-        .filter(isRecord)
-        .map((part) => (part.type === "text" && typeof part.text === "string" ? part.text : ""))
-        .join("");
-      return text.length > 0 ? text : null;
-    }
-    if (typeof firstChoice?.text === "string" && firstChoice.text.length > 0) return firstChoice.text;
-    if (typeof parsed.output_text === "string" && parsed.output_text.length > 0) return parsed.output_text;
-    const candidates = Array.isArray(parsed.candidates) ? parsed.candidates : [];
-    const candidateContent = isRecord(candidates[0]) && isRecord(candidates[0].content) ? candidates[0].content : null;
-    const candidateParts = candidateContent !== null && Array.isArray(candidateContent.parts) ? candidateContent.parts : [];
-    const candidateText = candidateParts
-      .filter(isRecord)
-      .map((part) => (typeof part.text === "string" ? part.text : ""))
-      .join("");
-    if (candidateText.length > 0) return candidateText;
-    for (const key of ["response", "text"]) {
-      if (typeof parsed[key] === "string" && parsed[key].length > 0) return parsed[key];
-    }
-    return null;
+    return extractProviderText(parsed, responseFormat);
   } catch {
     return null;
   }

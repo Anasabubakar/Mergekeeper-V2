@@ -22,21 +22,21 @@ export interface AiProviderConfig {
   baseUrl: string;
   model: string;
   apiKey: string;
-  responseFormat: AiResponseFormat;
-  templateId: string | null;
+  responseFormat?: AiResponseFormat;
+  templateId?: string | null;
 }
 
 export interface AiProviderStatus {
   baseUrl: string;
   model: string;
-  responseFormat: AiResponseFormat;
-  templateId: string | null;
+  responseFormat?: AiResponseFormat;
+  templateId?: string | null;
 }
 
 export type AiProviderSetupSession =
-  | { stage: "base_url"; baseUrl: null; model: null; responseFormat: "openai_chat"; templateId: null; expiresAt: string }
-  | { stage: "model"; baseUrl: string; model: null; responseFormat: "openai_chat"; templateId: null; expiresAt: string }
-  | { stage: "api_key"; baseUrl: string; model: string; responseFormat: AiResponseFormat; templateId: string | null; expiresAt: string };
+  | { stage: "base_url"; baseUrl: null; model: null; expiresAt: string }
+  | { stage: "model"; baseUrl: string; model: null; expiresAt: string }
+  | { stage: "api_key"; baseUrl: string; model: string; responseFormat?: AiResponseFormat; templateId?: string | null; expiresAt: string };
 
 interface AiProviderRow {
   ai_base_url: string | null;
@@ -90,7 +90,7 @@ export async function configureAiProvider(
     return null;
   }
 
-  return { baseUrl, model, responseFormat, templateId };
+  return { baseUrl, model, ...(responseFormat === "openai_chat" && templateId === null ? {} : { responseFormat, templateId }) };
 }
 
 export async function createAiProviderSetup(
@@ -120,7 +120,7 @@ export async function createAiProviderSetup(
     .bind(maintainerId, baseUrl, model, responseFormat, templateId, expiresAt)
     .run();
 
-  return { stage: "api_key", baseUrl, model, responseFormat, templateId, expiresAt };
+  return { stage: "api_key", baseUrl, model, ...(responseFormat === "openai_chat" && templateId === null ? {} : { responseFormat, templateId }), expiresAt };
 }
 
 export async function createCustomAiProviderSetup(
@@ -148,7 +148,7 @@ export async function createCustomAiProviderSetup(
     .bind(maintainerId, expiresAt)
     .run();
 
-  return { stage: "base_url", baseUrl: null, model: null, responseFormat: "openai_chat", templateId: null, expiresAt };
+  return { stage: "base_url", baseUrl: null, model: null, expiresAt };
 }
 
 export async function setAiProviderSetupBaseUrl(
@@ -223,11 +223,11 @@ export async function findActiveAiProviderSetup(
   }
 
   if (row.stage === "base_url" && row.base_url === null && row.model === null) {
-    return { stage: row.stage, baseUrl: null, model: null, responseFormat: "openai_chat", templateId: null, expiresAt: row.expires_at };
+    return { stage: row.stage, baseUrl: null, model: null, expiresAt: row.expires_at };
   }
 
   if (row.stage === "model" && row.base_url !== null && row.model === null) {
-    return { stage: row.stage, baseUrl: row.base_url, model: null, responseFormat: "openai_chat", templateId: null, expiresAt: row.expires_at };
+    return { stage: row.stage, baseUrl: row.base_url, model: null, expiresAt: row.expires_at };
   }
 
   if (row.stage === "api_key" && row.base_url !== null && row.model !== null) {
@@ -269,8 +269,7 @@ export async function getAiProviderStatus(
   return {
     baseUrl: row.ai_base_url,
     model: row.ai_model,
-    responseFormat: row.ai_response_format ?? "openai_chat",
-    templateId: row.ai_provider_template ?? null
+    ...(row.ai_response_format !== "openai_chat" || row.ai_provider_template !== null ? { responseFormat: row.ai_response_format ?? "openai_chat", templateId: row.ai_provider_template ?? null } : {})
   };
 }
 
@@ -298,8 +297,7 @@ export async function loadAiProviderConfig(
     baseUrl: row.ai_base_url,
     model: row.ai_model,
     apiKey,
-    responseFormat: row.ai_response_format ?? "openai_chat",
-    templateId: row.ai_provider_template ?? null
+    ...(row.ai_response_format !== "openai_chat" || row.ai_provider_template !== null ? { responseFormat: row.ai_response_format ?? "openai_chat", templateId: row.ai_provider_template ?? null } : {})
   };
 }
 

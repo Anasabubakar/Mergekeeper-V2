@@ -1,4 +1,5 @@
 import type { AiProviderConfig } from "../db/ai-provider.ts";
+import { extractProviderText } from "../ai/provider-response.ts";
 import type { ReviewStrictness } from "../db/operations.ts";
 
 const MAX_PROVIDER_RESPONSE_BYTES = 1024 * 1024;
@@ -61,7 +62,8 @@ export async function reviewPullRequest({
   input: PullRequestReviewInput;
   fetcher?: typeof fetch;
 }): Promise<PullRequestReviewResult> {
-  const endpoint = createChatCompletionsEndpoint(provider.baseUrl);
+  const responseFormat = provider.responseFormat ?? "openai_chat";
+  const endpoint = createProviderEndpoint(provider, responseFormat);
   assertReviewInput(input);
 
   const response = await fetcher(endpoint, {
@@ -70,21 +72,23 @@ export async function reviewPullRequest({
       accept: "application/json",
       authorization: "Bearer " + provider.apiKey,
       "content-type": "application/json",
+      ...(responseFormat === "anthropic_messages" ? { "anthropic-version": "2023-06-01" } : {}),
       "user-agent": MERGEKEEPER_USER_AGENT
     },
-    body: JSON.stringify({
-      model: provider.model,
-      messages: [
-        {
-          role: "system",
-          content: buildSystemPrompt(input.reviewStrictness)
-        },
-        {
-          role: "user",
-          content: JSON.stringify(input)
+    body: JSON.stringify(responseFormat === "anthropic_messages"
+      ? {
+          model: provider.model,
+          max_tokens: 1200,
+          system: buildSystemPrompt(input.reviewStrictness),
+          messages: [{ role: "user", content: JSON.stringify(input) }]
         }
-      ]
-    })
+      : {
+          model: provider.model,
+          messages: [
+            { role: "system", content: buildSystemPrompt(input.reviewStrictness) },
+            { role: "user", content: JSON.stringify(input) }
+          ]
+        })
   });
   const payload = await readJsonResponse(response);
 
@@ -96,7 +100,10 @@ export async function reviewPullRequest({
     );
   }
 
-  const content = extractAssistantContent(payload);
+  const content = extractProviderText(payload, responseFormat);
+  if (content === null) {
+    throw new AiProviderError("AI provider review response was malformed");
+  }
   const parsed = parseJsonObject(content);
 
   if (parsed === null) {
@@ -125,15 +132,15 @@ function buildSystemPrompt(reviewStrictness: ReviewStrictness): string {
   ].join("\n");
 }
 
-function createChatCompletionsEndpoint(baseUrl: string): string {
-  const parsed = new URL(baseUrl);
+function createProviderEndpoint(provider: AiProviderConfig, responseFormat: "openai_chat" | "anthropic_messages"): string {
+  const parsed = new URL(provider.baseUrl);
 
   if (parsed.protocol !== "https:") {
     throw new TypeError("AI provider base URL must use HTTPS");
   }
 
   const pathname = parsed.pathname.replace(/\/$/, "");
-  parsed.pathname = pathname + "/chat/completions";
+  parsed.pathname = pathname + (responseFormat === "anthropic_messages" ? "/messages" : "/chat/completions");
   parsed.search = "";
   parsed.hash = "";
   return parsed.toString();
@@ -161,30 +168,6 @@ function assertReviewInput(input: PullRequestReviewInput): void {
   ) {
     throw new TypeError("Pull request review input is incomplete");
   }
-}
-
-function extractAssistantContent(payload: Record<string, unknown> | null): string {
-  const choices = Array.isArray(payload?.choices) ? payload.choices : [];
-  const firstChoice = isRecord(choices[0]) ? choices[0] : null;
-  const message = isRecord(firstChoice?.message) ? firstChoice.message : null;
-  const content = message?.content;
-
-  if (typeof content === "string" && content.length > 0) {
-    return content;
-  }
-
-  if (Array.isArray(content)) {
-    const text = content
-      .filter(isRecord)
-      .map((part) => (part.type === "text" && typeof part.text === "string" ? part.text : ""))
-      .join("");
-
-    if (text.length > 0) {
-      return text;
-    }
-  }
-
-  throw new AiProviderError("AI provider review response was malformed");
 }
 
 function parseJsonObject(value: string): Record<string, unknown> | null {
