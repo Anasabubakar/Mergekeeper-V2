@@ -3,6 +3,7 @@ export type PullRequestActionCommand =
       kind: "merge" | "close";
       repository: string;
       pullRequestNumber: number;
+      reviewOverride?: boolean;
     }
   | {
       kind: "comment";

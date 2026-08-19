@@ -57,7 +57,7 @@ type ConversationAction =
       reviewStrictness?: "standard" | "strict";
       customGuidance?: string | null;
     }
-  | { kind: "merge" | "close"; repository: string; pullRequestNumber: number }
+  | { kind: "merge" | "close"; repository: string; pullRequestNumber: number; reviewOverride?: boolean }
   | { kind: "comment"; repository: string; pullRequestNumber: number; body: string };
 
 interface ConversationResult {
@@ -116,7 +116,7 @@ export async function handleConversationalTelegramMessage({
   }, TYPING_HEARTBEAT_MS);
 
   try {
-    const result = await runConversationAgent(database, maintainerId, provider, fetcher);
+    const result = await runConversationAgent(database, maintainerId, provider, fetcher, hasExplicitReviewOverride(text));
     const actionSummary = await applyActions({
       database,
       maintainerId,
@@ -160,7 +160,8 @@ async function runConversationAgent(
   database: D1Database,
   maintainerId: number,
   provider: AiProviderConfig,
-  fetcher?: typeof fetch
+  fetcher?: typeof fetch,
+  allowReviewOverride = false
 ): Promise<ConversationResult> {
   const httpFetcher = fetcher ?? fetch;
   const [repositories, conversation, pullRequests] = await Promise.all([
@@ -202,7 +203,7 @@ async function runConversationAgent(
     "If required context is ambiguous, ask a clarifying question and return no actions.",
     "Merge, close, and comment actions are allowed only when the maintainer clearly requests them and supplies an unambiguous repository and PR.",
     'Reply naturally in plain text for ordinary conversation. When an explicit action is requested, you may instead return raw JSON without Markdown fences: {"reply":string,"actions":array}.',
-    'Allowed actions: scope {kind,repository,issueNumber,note}; prioritize {kind,repository,issueNumber}; hold/release_hold/status/merge/close {kind,repository,pullRequestNumber}; comment {kind,repository,pullRequestNumber,body}; assign {kind,repository,issueNumber,assigneeHandle}; configure_repository {kind,repository,mergePermission?,mergeMethod?,reviewStrictness?,customGuidance?}.',
+    'Allowed actions: scope {kind,repository,issueNumber,note}; prioritize {kind,repository,issueNumber}; hold/release_hold/status/merge/close {kind,repository,pullRequestNumber}; comment {kind,repository,pullRequestNumber,body}; assign {kind,repository,issueNumber,assigneeHandle}; configure_repository {kind,repository,mergePermission?,mergeMethod?,reviewStrictness?,customGuidance?}. For merge, set reviewOverride:true only when the maintainer explicitly says to merge without, bypass, or skip MergeKeeper review; never infer this from context.',
     "For configure_repository, include only the settings the maintainer explicitly asks to change. Use customGuidance:null only when the maintainer explicitly asks to clear guidance.",
     "Never infer destructive intent. Questions about a PR return no merge or close action.",
     "Actions are applied only after strict validation."
@@ -240,7 +241,7 @@ async function runConversationAgent(
   
   const body = await readJson(response, responseFormat);
   if (!response.ok) throw new AiConversationProviderError(response.status);
-  return parseConversationResponse(body);
+  return parseConversationResponse(body, allowReviewOverride);
 }
 
 async function applyActions({
@@ -317,7 +318,12 @@ async function applyActions({
       const result = await executePullRequestAction({
         command: action.kind === "comment"
           ? { kind: "comment", repository: repository.full_name, pullRequestNumber: action.pullRequestNumber, body: action.body }
-          : { kind: action.kind, repository: repository.full_name, pullRequestNumber: action.pullRequestNumber },
+          : {
+              kind: action.kind,
+              repository: repository.full_name,
+              pullRequestNumber: action.pullRequestNumber,
+              ...(action.kind === "merge" && action.reviewOverride === true ? { reviewOverride: true } : {})
+            },
         database,
         maintainerId,
         chatId,
@@ -333,7 +339,7 @@ async function applyActions({
   return summaries;
 }
 
-function parseConversationResponse(value: string | null): ConversationResult {
+function parseConversationResponse(value: string | null, allowReviewOverride = false): ConversationResult {
   if (value === null || value.trim().length === 0 || value.length > MAX_REPLY_LENGTH) {
     throw new AiConversationResponseError();
   }
@@ -343,25 +349,30 @@ function parseConversationResponse(value: string | null): ConversationResult {
     return { reply: value.trim(), actions: [] };
   }
 
-  return validateConversationResult(parsed);
+  return validateConversationResult(parsed, allowReviewOverride);
 }
 
-function validateConversationResult(value: Record<string, unknown>): ConversationResult {
+function validateConversationResult(value: Record<string, unknown>, allowReviewOverride = false): ConversationResult {
   const reply = value?.reply;
   const rawActions = value?.actions;
   if (typeof reply !== "string" || reply.trim().length === 0 || reply.length > MAX_REPLY_LENGTH || !Array.isArray(rawActions) || rawActions.length > 5) {
     throw new AiConversationResponseError();
   }
-  const actions = rawActions.map(validateAction);
+  const actions = rawActions.map((action) => validateAction(action, allowReviewOverride));
   return { reply: reply.trim(), actions };
 }
 
-function validateAction(value: unknown): ConversationAction {
+function validateAction(value: unknown, allowReviewOverride = false): ConversationAction {
   if (!isRecord(value) || typeof value.kind !== "string" || typeof value.repository !== "string" || value.repository.length === 0) throw new Error("AI conversation action was malformed");
   if (value.kind === "scope" && positive(value.issueNumber) && typeof value.note === "string" && value.note.length > 0 && value.note.length <= 3000) return { kind: "scope", repository: value.repository, issueNumber: value.issueNumber, note: value.note.trim() };
   if (value.kind === "prioritize" && positive(value.issueNumber)) return { kind: "prioritize", repository: value.repository, issueNumber: value.issueNumber };
   if ((value.kind === "hold" || value.kind === "release_hold" || value.kind === "status") && positive(value.pullRequestNumber)) return { kind: value.kind, repository: value.repository, pullRequestNumber: value.pullRequestNumber };
-  if ((value.kind === "merge" || value.kind === "close") && positive(value.pullRequestNumber)) return { kind: value.kind, repository: value.repository, pullRequestNumber: value.pullRequestNumber };
+  if ((value.kind === "merge" || value.kind === "close") && positive(value.pullRequestNumber)) return {
+    kind: value.kind,
+    repository: value.repository,
+    pullRequestNumber: value.pullRequestNumber,
+    ...(value.kind === "merge" && allowReviewOverride ? { reviewOverride: true } : {})
+  };
   if (value.kind === "comment" && positive(value.pullRequestNumber) && typeof value.body === "string" && value.body.trim().length > 0 && value.body.length <= 65_536) return { kind: "comment", repository: value.repository, pullRequestNumber: value.pullRequestNumber, body: value.body.trim() };
   if (value.kind === "assign" && positive(value.issueNumber) && typeof value.assigneeHandle === "string" && /^@?[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(value.assigneeHandle)) return { kind: "assign", repository: value.repository, issueNumber: value.issueNumber, assigneeHandle: value.assigneeHandle.replace(/^@/, "") };
   if (value.kind === "configure_repository") {
@@ -385,6 +396,11 @@ function validateAction(value: unknown): ConversationAction {
 }
 
 function positive(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value > 0; }
+
+function hasExplicitReviewOverride(value: string): boolean {
+  return /\b(?:without|bypass(?:ing)?|skip(?:ping)?)\b[\s\S]{0,40}\breview\b/i.test(value)
+    || /\breview\b[\s\S]{0,40}\b(?:without|bypass(?:ing)?|skip(?:ping)?)\b/i.test(value);
+}
 function isRecord(value: unknown): value is Record<string, any> { return typeof value === "object" && value !== null && !Array.isArray(value); }
 
 function isAbortError(error: unknown): boolean {

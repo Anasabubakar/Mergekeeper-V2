@@ -14,13 +14,13 @@ export function formatTelegramNewPr(input: {
 export function formatTelegramPreMergeStatus(input: {
   repository: string;
   pullRequestNumber: number;
-  issueNumber: number;
+  issueNumber: number | null;
   reviewSummary: string;
   scopeStatus?: "in_scope" | "needs_call";
 }): string {
   return [
     " Status — " + singleLine(input.repository) + " #" + input.pullRequestNumber,
-    "Issue: #" + input.issueNumber,
+    "Issue: " + (input.issueNumber === null ? "not linked" : "#" + input.issueNumber),
     input.scopeStatus === "needs_call"
       ? "Scope: \u26a0\ufe0f needs your call"
       : "Scope: \u2705 in scope",

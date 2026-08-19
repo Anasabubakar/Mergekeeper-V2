@@ -150,6 +150,7 @@ export async function executePullRequestAction({
       installationToken: installationToken.token,
       token,
       chatId,
+      reviewOverride: command.reviewOverride === true,
       fetcher,
       telegramFetcher
     });
@@ -177,6 +178,7 @@ async function handleMerge({
   installationToken,
   token,
   chatId,
+  reviewOverride,
   fetcher,
   telegramFetcher
 }: {
@@ -188,6 +190,7 @@ async function handleMerge({
   installationToken: string;
   token: string;
   chatId: number;
+  reviewOverride: boolean;
   fetcher?: typeof fetch;
   telegramFetcher?: typeof fetch;
 }): Promise<{
@@ -208,10 +211,10 @@ async function handleMerge({
     return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} is on hold.`);
   }
   const event = await findPullRequestEventByNumber(database, maintainerId, repository.id, pullRequestNumber);
-  if (event === null || event.last_reviewed_head_sha === null) {
+  if (!reviewOverride && (event === null || event.last_reviewed_head_sha === null)) {
     return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} has no completed MergeKeeper review.`);
   }
-  if (event.last_reviewed_head_sha !== state.headSha) {
+  if (!reviewOverride && event !== null && event.last_reviewed_head_sha !== state.headSha) {
     return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} changed after its last review.`);
   }
   const ci = await getGitHubCiStatus({ owner: repository.owner, repository: repository.name, ref: state.headSha, token: installationToken, fetcher });
@@ -221,7 +224,7 @@ async function handleMerge({
   if (state.mergeable === false) {
     return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} is not mergeable.`);
   }
-  if (event.linked_issue_number === null) {
+  if (!reviewOverride && (event === null || event.linked_issue_number === null)) {
     return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} has no linked issue.`);
   }
 
@@ -231,9 +234,11 @@ async function handleMerge({
     text: formatTelegramPreMergeStatus({
       repository: repository.full_name,
       pullRequestNumber,
-      issueNumber: event.linked_issue_number,
-      reviewSummary: event.review_summary ?? "Maintainer requested merge after review.",
-      scopeStatus: event.scope_check_result === "in_scope" ? "in_scope" : "needs_call"
+      issueNumber: event?.linked_issue_number ?? null,
+      reviewSummary: reviewOverride
+        ? "Maintainer explicitly authorized merge without a MergeKeeper review."
+        : event?.review_summary ?? "Maintainer requested merge after review.",
+      scopeStatus: event?.scope_check_result === "in_scope" ? "in_scope" : "needs_call"
     }),
     fetcher: telegramFetcher
   });
@@ -260,9 +265,9 @@ async function handleMerge({
       token: installationToken,
       body: formatGitHubMergeComment({
         mergeMethod: repository.merge_method,
-        assignmentStatus: event.assignment_status,
-        linkedIssueNumber: event.linked_issue_number,
-        openerHandle: event.opener_handle
+        assignmentStatus: event?.assignment_status ?? null,
+        linkedIssueNumber: event?.linked_issue_number ?? null,
+        openerHandle: event?.opener_handle ?? "unknown"
       }),
       fetcher
     });
@@ -271,7 +276,7 @@ async function handleMerge({
   }
   return {
     outcome: "pull_request_action_completed",
-    message: `Merged - ${repository.full_name} PR #${pullRequestNumber} (${repository.merge_method}).`
+    message: `Merged - ${repository.full_name} PR #${pullRequestNumber} (${repository.merge_method})${reviewOverride ? " with maintainer review override" : ""}.`
   };
 }
 
