@@ -5,7 +5,10 @@ import {
   getGitHubPullRequestState,
   mergeGitHubPullRequest
 } from "../github/merge-client.ts";
-import { createGitHubIssueComment } from "../github/review-client.ts";
+import {
+  createGitHubIssueComment,
+  createGitHubPullRequestReview
+} from "../github/review-client.ts";
 import {
   findPullRequestControl,
   findPullRequestEventByNumber,
@@ -243,6 +246,19 @@ async function handleMerge({
     }),
     fetcher: telegramFetcher
   });
+
+  if (reviewOverride) {
+    await createGitHubPullRequestReview({
+      owner: repository.owner,
+      repository: repository.name,
+      pullRequestNumber,
+      token: installationToken,
+      event: "APPROVE",
+      body: "**Approved**\n\nMaintainer-authorized dependency-bot merge.",
+      commitId: state.headSha,
+      fetcher
+    });
+  }
 
   const merge = await mergeGitHubPullRequest({
     owner: repository.owner,
