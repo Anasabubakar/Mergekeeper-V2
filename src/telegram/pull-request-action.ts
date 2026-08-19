@@ -1,4 +1,4 @@
-import { createGitHubInstallationToken } from "../github/app-auth.ts";
+import { createGitHubInstallationToken, GitHubApiError } from "../github/app-auth.ts";
 import { getGitHubCiStatus } from "../github/ci-client.ts";
 import {
   closeGitHubPullRequest,
@@ -141,7 +141,7 @@ export async function executePullRequestAction({
       };
     }
 
-    return handleMerge({
+    return await handleMerge({
       database,
       maintainerId,
       repository,
@@ -162,9 +162,10 @@ export async function executePullRequestAction({
       action: command.kind,
       message: error instanceof Error ? error.message : "unknown_error"
     }));
+    const detail = error instanceof GitHubApiError ? ` ${error.message}` : "";
     return {
       outcome: "pull_request_action_failed",
-      message: `Action failed - ${repository.full_name} PR #${command.pullRequestNumber}. No further action was taken.`
+      message: `Action failed - ${repository.full_name} PR #${command.pullRequestNumber}.${detail} No further action was taken.`
     };
   }
 }
