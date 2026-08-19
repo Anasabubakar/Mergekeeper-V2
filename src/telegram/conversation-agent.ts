@@ -20,6 +20,7 @@ import { extractProviderText } from "../ai/provider-response.ts";
 
 const MAX_RESPONSE_BYTES = 512 * 1024;
 const MAX_REPLY_LENGTH = 4000;
+const AI_PROVIDER_TIMEOUT_MS = 20_000;
 
 class AiConversationProviderError extends Error {
   readonly status: number;
@@ -131,6 +132,8 @@ export async function handleConversationalTelegramMessage({
     }));
     const reply = error instanceof AiConversationProviderError && error.status === 401
       ? "The configured AI provider rejected its API key (401). No action was taken. Use /ai to reconnect the provider, then send your message again."
+      : error instanceof AiConversationProviderError && error.status === 408
+        ? "The configured AI provider timed out. No action was taken. Check the provider status or use /ai to reconnect it, then try again."
       : error instanceof AiConversationProviderError
         ? "The configured AI provider could not process that request. No action was taken. Use /ai to check the provider settings, then try again."
         : error instanceof AiConversationResponseError
@@ -211,7 +214,18 @@ async function runConversationAgent(
     },
     body: JSON.stringify(requestBody)
   };
-  let response = await httpFetcher(endpoint, requestInit);
+  let response: Response;
+  try {
+    response = await httpFetcher(endpoint, {
+      ...requestInit,
+      signal: AbortSignal.timeout(AI_PROVIDER_TIMEOUT_MS)
+    });
+  } catch (error) {
+    if (isAbortError(error)) {
+      throw new AiConversationProviderError(408);
+    }
+    throw error;
+  }
   
   const body = await readJson(response, responseFormat);
   if (!response.ok) throw new AiConversationProviderError(response.status);
@@ -361,6 +375,10 @@ function validateAction(value: unknown): ConversationAction {
 
 function positive(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value > 0; }
 function isRecord(value: unknown): value is Record<string, any> { return typeof value === "object" && value !== null && !Array.isArray(value); }
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && (error.name === "AbortError" || error.name === "TimeoutError");
+}
 
 async function readJson(response: Response, responseFormat: "openai_chat" | "anthropic_messages"): Promise<string | null> {
   const body = await readBoundedBody(response, MAX_RESPONSE_BYTES);

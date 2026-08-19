@@ -219,6 +219,24 @@ test("surfaces provider failures without exposing its API key", async () => {
   );
 });
 
+test("surfaces provider timeouts as a bounded review failure", async () => {
+  await assert.rejects(
+    reviewPullRequest({
+      provider,
+      input,
+      fetcher: async () => {
+        throw new DOMException("timed out", "TimeoutError");
+      }
+    }),
+    (error) => {
+      assert.equal(error instanceof AiProviderError, true);
+      assert.equal(error.status, 408);
+      assert.match(error.message, /timed out/);
+      return true;
+    }
+  );
+});
+
 test("rejects review input that is too large before calling the provider", async () => {
   let calls = 0;
 

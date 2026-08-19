@@ -338,6 +338,35 @@ test("explains provider authentication failures without exposing credentials", a
   assert.equal(messages.at(-1).text.includes(provider.apiKey), false);
 });
 
+test("times out a stalled provider and still sends a Telegram reply", async () => {
+  const messages = [];
+  const database = createDatabase({
+    firstResults: [providerRow(), null],
+    allResults: [result({ results: [repositoryRow()] }), result({ results: [] }), result({ results: [] }), result({ results: [] })]
+  });
+
+  const handled = await handleConversationalTelegramMessage({
+    database,
+    maintainerId: 1,
+    encryptionKey,
+    text: "hello",
+    chatId: 6276900263,
+    token: "123:test",
+    fetcher: async (input, init) => {
+      const request = new Request(input, init);
+      if (request.url.includes("api.telegram.org")) {
+        messages.push(await request.json());
+        return Response.json({ ok: true, result: { message_id: 1 } });
+      }
+      throw new DOMException("timed out", "TimeoutError");
+    }
+  });
+
+  assert.equal(handled, "conversation_failed");
+  assert.match(messages.at(-1).text, /provider timed out/i);
+  assert.match(messages.at(-1).text, /\/ai/);
+});
+
 function providerRow() {
   return {
     ai_base_url: provider.baseUrl,

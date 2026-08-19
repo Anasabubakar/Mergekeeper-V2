@@ -4,6 +4,7 @@ import type { ReviewStrictness } from "../db/operations.ts";
 
 const MAX_PROVIDER_RESPONSE_BYTES = 1024 * 1024;
 const MAX_REVIEW_INPUT_CHARACTERS = 160_000;
+const AI_PROVIDER_TIMEOUT_MS = 20_000;
 const MERGEKEEPER_USER_AGENT = "MergeKeeper/2";
 
 export type ReviewScope = "in_scope" | "out_of_scope";
@@ -66,30 +67,39 @@ export async function reviewPullRequest({
   const endpoint = createProviderEndpoint(provider, responseFormat);
   assertReviewInput(input);
 
-  const response = await fetcher(endpoint, {
-    method: "POST",
-    headers: {
-      accept: "application/json",
-      authorization: "Bearer " + provider.apiKey,
-      "content-type": "application/json",
-      ...(responseFormat === "anthropic_messages" ? { "anthropic-version": "2023-06-01" } : {}),
-      "user-agent": MERGEKEEPER_USER_AGENT
-    },
-    body: JSON.stringify(responseFormat === "anthropic_messages"
-      ? {
-          model: provider.model,
-          max_tokens: 1200,
-          system: buildSystemPrompt(input.reviewStrictness),
-          messages: [{ role: "user", content: JSON.stringify(input) }]
-        }
-      : {
-          model: provider.model,
-          messages: [
-            { role: "system", content: buildSystemPrompt(input.reviewStrictness) },
-            { role: "user", content: JSON.stringify(input) }
-          ]
-        })
-  });
+  let response: Response;
+  try {
+    response = await fetcher(endpoint, {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        authorization: "Bearer " + provider.apiKey,
+        "content-type": "application/json",
+        ...(responseFormat === "anthropic_messages" ? { "anthropic-version": "2023-06-01" } : {}),
+        "user-agent": MERGEKEEPER_USER_AGENT
+      },
+      body: JSON.stringify(responseFormat === "anthropic_messages"
+        ? {
+            model: provider.model,
+            max_tokens: 1200,
+            system: buildSystemPrompt(input.reviewStrictness),
+            messages: [{ role: "user", content: JSON.stringify(input) }]
+          }
+        : {
+            model: provider.model,
+            messages: [
+              { role: "system", content: buildSystemPrompt(input.reviewStrictness) },
+              { role: "user", content: JSON.stringify(input) }
+            ]
+          }),
+      signal: AbortSignal.timeout(AI_PROVIDER_TIMEOUT_MS)
+    });
+  } catch (error) {
+    if (error instanceof DOMException && (error.name === "AbortError" || error.name === "TimeoutError")) {
+      throw new AiProviderError("AI provider review request timed out", 408);
+    }
+    throw error;
+  }
   const payload = await readJsonResponse(response);
 
   if (!response.ok) {
