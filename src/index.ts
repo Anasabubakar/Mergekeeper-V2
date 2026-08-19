@@ -2,6 +2,7 @@ import { handleGitHubWebhook } from "./github/webhook.ts";
 import { handleGitHubSetup } from "./github/setup.ts";
 import { handleTelegramWebhook } from "./telegram/webhook.ts";
 import { getRepositoryAgentStubByName } from "./agents/repository-agent-client.ts";
+import { loadAiProviderConfig } from "./db/ai-provider.ts";
 
 export { RepositoryAgent } from "./agents/repository-agent.ts";
 export type { RepositoryAgentConfig } from "./agents/repository-agent-config.ts";
@@ -12,6 +13,8 @@ const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
   "cache-control": "no-store"
 } as const;
+
+const PROVIDER_DIAGNOSTIC_PATH = "/__diagnostic/provider-shape-7f3c9a1e";
 
 export default {
   async fetch(request, env, ctx): Promise<Response> {
@@ -34,6 +37,10 @@ export default {
 
     if (url.pathname === "/webhooks/telegram") {
       return handleTelegramWebhook(request, env);
+    }
+
+    if (request.method === "GET" && url.pathname === PROVIDER_DIAGNOSTIC_PATH) {
+      return diagnoseConfiguredProvider(env);
     }
 
     if (request.method !== "GET" || url.pathname !== "/health") {
@@ -67,3 +74,64 @@ export default {
     }
   }
 } satisfies ExportedHandler<Env>;
+
+async function diagnoseConfiguredProvider(env: Env): Promise<Response> {
+  try {
+    const provider = await loadAiProviderConfig(env.DB, 1, env.AI_CONFIG_ENCRYPTION_KEY);
+    if (provider === null) {
+      return Response.json({ error: "provider_not_configured" }, { status: 404, headers: JSON_HEADERS });
+    }
+
+    const response = await fetch(new URL("/v1/chat/completions", provider.baseUrl), {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${provider.apiKey}`,
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({
+        model: provider.model,
+        messages: [{ role: "user", content: "Say hello in one sentence." }],
+        temperature: 0.7
+      }),
+      signal: AbortSignal.timeout(20_000)
+    });
+    const raw = await response.text();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return Response.json({
+        status: response.status,
+        contentType: response.headers.get("content-type"),
+        bodyType: "non_json",
+        bodyLength: raw.length
+      }, { headers: JSON_HEADERS });
+    }
+    return Response.json({
+      status: response.status,
+      contentType: response.headers.get("content-type"),
+      shape: describeProviderResponse(parsed)
+    }, { headers: JSON_HEADERS });
+  } catch (error) {
+    return Response.json({
+      error: error instanceof Error ? error.name : "unknown_error",
+      message: error instanceof Error ? error.message : "unknown error"
+    }, { status: 502, headers: JSON_HEADERS });
+  }
+}
+
+function describeProviderResponse(value: unknown, depth = 0): unknown {
+  if (depth >= 4) return Array.isArray(value) ? `array(${value.length})` : typeof value;
+  if (typeof value === "string") return { type: "string", length: value.length };
+  if (value === null || typeof value !== "object") return typeof value;
+  if (Array.isArray(value)) {
+    return {
+      type: "array",
+      length: value.length,
+      first: value.length === 0 ? null : describeProviderResponse(value[0], depth + 1)
+    };
+  }
+  return Object.fromEntries(
+    Object.entries(value).map(([key, child]) => [key, describeProviderResponse(child, depth + 1)])
+  );
+}
