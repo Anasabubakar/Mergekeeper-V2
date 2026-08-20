@@ -132,7 +132,7 @@ export async function handleTelegramWebhook(
     ? await findMaintainerByTelegramUserId(env.DB, metadata.senderId)
     : null;
   const groupCommand = parseCommand(metadata.text);
-  const groupReviewControlRequest = /^(?:\/mergekeeper(?:@[A-Za-z0-9_]{1,32})?\s+group-reviews\s+(?:on|off|enable|disable)|\/mergekeeper-on(?:@[A-Za-z0-9_]{1,32})?)$/i.test(metadata.text?.trim() ?? "");
+  const groupReviewControlRequest = /^(?:\/mergekeeper(?:@[A-Za-z0-9_]{1,32})?\s+group-reviews\s+(?:on|off|enable|disable)|\/mergekeeper[-_](?:on|off)(?:@[A-Za-z0-9_]{1,32})?)$/i.test(metadata.text?.trim() ?? "");
   const groupCommandRequest = isGroupChat && groupMaintainer !== null && (metadata.callbackQueryId !== null || (groupCommand !== null && !groupReviewControlRequest));
   if (isGroupChat && dependencies.waitUntil !== undefined) {
     dependencies = {

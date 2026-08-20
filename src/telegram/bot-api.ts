@@ -48,7 +48,8 @@ export const MERGEKEEPER_BOT_COMMANDS: TelegramBotCommand[] = [
   { command: "mcp", description: "Manage MCP servers" },
   { command: "connect", description: "Connect a GitHub installation" },
   { command: "group_reviews", description: "Enable or disable a group" },
-  { command: "mergekeeper", description: "Control reviews inside a group" }
+  { command: "mergekeeper_on", description: "Enable reviews in this group" },
+  { command: "mergekeeper_off", description: "Disable reviews in this group" }
 ];
 
 export class TelegramApiError extends Error {

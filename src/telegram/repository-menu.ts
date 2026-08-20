@@ -44,7 +44,7 @@ export async function sendTelegramHelp({
       "/mcp - MCP server settings",
       "/group_reviews enable <chat_id> - Enable PR reviews in a group",
       "/group_reviews disable <chat_id> - Disable PR reviews in a group",
-      "In a group: /mergekeeper-on",
+      "In a group: /mergekeeper_on or /mergekeeper_off",
       "Review in a group: @MergeKeeperBot <PR link> [more PR links]",
       "/connect - Connect a GitHub installation",
       "/help - Show this guide"

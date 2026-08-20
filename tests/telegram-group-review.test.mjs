@@ -36,4 +36,6 @@ test("parses private per-group enablement commands", () => {
 test("parses the short in-group enablement command", () => {
   assert.deepEqual(parseGroupReviewControl("/mergekeeper-on"), { enabled: true });
   assert.deepEqual(parseGroupReviewControl("/mergekeeper-on@MergeKeeperBot"), { enabled: true });
+  assert.deepEqual(parseGroupReviewControl("/mergekeeper_on"), { enabled: true });
+  assert.deepEqual(parseGroupReviewControl("/mergekeeper_off"), { enabled: false });
 });

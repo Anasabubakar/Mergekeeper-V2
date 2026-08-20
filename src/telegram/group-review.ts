@@ -143,7 +143,7 @@ export async function handleGroupTelegramMessage({
   }
   const setting = await findEnabledTelegramGroupReview(database, chatId);
   if (setting === null) {
-    if (messageId !== null) await sendGroupMessage({ token, chatId, text: "Group review is disabled here. A maintainer must enable it with /mergekeeper-on.", replyToMessageId: messageId, fetcher: telegramFetcher, waitUntil });
+    if (messageId !== null) await sendGroupMessage({ token, chatId, text: "Group review is disabled here. A maintainer must enable it with /mergekeeper_on.", replyToMessageId: messageId, fetcher: telegramFetcher, waitUntil });
     return "group_review_completed";
   }
   if (messageId === null) return "group_review_ignored";
@@ -199,7 +199,8 @@ async function requireTelegramGroupOwnership(database: D1Database, maintainerId:
 }
 
 export function parseGroupReviewControl(text: string): { enabled: boolean } | null {
-  if (/^\/mergekeeper-on(?:@[A-Za-z0-9_]{1,32})?$/i.test(text.trim())) return { enabled: true };
+  const short = /^\/mergekeeper[-_](on|off)(?:@[A-Za-z0-9_]{1,32})?$/i.exec(text.trim());
+  if (short !== null) return { enabled: short[1].toLowerCase() === "on" };
   const match = /^\/mergekeeper(?:@[A-Za-z0-9_]{1,32})?\s+group-reviews\s+(on|off|enable|disable)$/i.exec(text.trim());
   if (match === null) return null;
   return { enabled: match[1].toLowerCase() === "on" || match[1].toLowerCase() === "enable" };
