@@ -55,7 +55,7 @@ import { parseMaintainerControl, type MaintainerControl } from "./maintainer-con
 import { handleConversationalTelegramMessage } from "./conversation-agent.ts";
 import { parsePullRequestActionCommand } from "./pull-request-action-command.ts";
 import { handlePullRequestAction } from "./pull-request-action.ts";
-import { handleGroupTelegramMessage, handlePrivateGroupReviewCommand, parsePrivateGroupReviewCommand } from "./group-review.ts";
+import { handleGroupTelegramMessage, handlePrivateGroupReviewCommand, handleTelegramGroupSettingsCallback, parsePrivateGroupReviewCommand, registerTelegramGroupMembership, sendTelegramGroupSettings } from "./group-review.ts";
 
 const MAX_TELEGRAM_PAYLOAD_BYTES = 1024 * 1024;
 const TELEGRAM_SECRET_HEADER = "x-telegram-bot-api-secret-token";
@@ -124,6 +124,20 @@ export async function handleTelegramWebhook(
     })
   );
 
+  if (metadata.membershipStatus !== null && (metadata.chatType === "group" || metadata.chatType === "supergroup") && metadata.chatId !== null) {
+    const maintainer = metadata.senderId === null ? null : await findMaintainerByTelegramUserId(env.DB, metadata.senderId);
+    await registerTelegramGroupMembership({
+      database: env.DB,
+      chatId: metadata.chatId,
+      title: metadata.groupTitle,
+      username: metadata.groupUsername,
+      chatType: metadata.chatType,
+      maintainerId: maintainer?.id,
+      active: metadata.membershipStatus === "member" || metadata.membershipStatus === "administrator"
+    });
+    return jsonResponse({ accepted: true, handled: "group_membership_recorded" }, 202);
+  }
+
   if (metadata.chatType === "group" || metadata.chatType === "supergroup") {
     const handled = await handleGroupTelegramMessage({
       database: env.DB,
@@ -137,7 +151,10 @@ export async function handleTelegramWebhook(
       token: env.TELEGRAM_BOT_TOKEN,
       githubFetcher: dependencies.githubFetcher,
       aiFetcher: dependencies.aiFetcher,
-      telegramFetcher: dependencies.telegramFetcher
+      telegramFetcher: dependencies.telegramFetcher,
+      groupTitle: metadata.groupTitle,
+      groupUsername: metadata.groupUsername,
+      chatType: metadata.chatType as "group" | "supergroup"
     });
     return jsonResponse(
       handled === "group_review_ignored"
@@ -227,6 +244,21 @@ export async function handleTelegramWebhook(
         return jsonResponse({ accepted: true, handled: mcpHandled }, 202);
       }
 
+      const groupSettingsHandled = await handleTelegramGroupSettingsCallback({
+        data: callbackData,
+        database: env.DB,
+        maintainerId: maintainer.id,
+        chatId: metadata.chatId,
+        messageId: metadata.messageId,
+        token: env.TELEGRAM_BOT_TOKEN,
+        telegramFetcher: dependencies.telegramFetcher
+      });
+      if (groupSettingsHandled !== null) return jsonResponse({ accepted: true, handled: groupSettingsHandled }, 202);
+      if (callbackData === "mk:groups") {
+        await sendTelegramGroupSettings({ database: env.DB, maintainerId: maintainer.id, chatId: metadata.chatId, token: env.TELEGRAM_BOT_TOKEN, telegramFetcher: dependencies.telegramFetcher });
+        return jsonResponse({ accepted: true, handled: "group_settings_shown" }, 202);
+      }
+
       const controlHandled = await handleMaintainerControlCallback({
         data: callbackData,
         database: env.DB,
@@ -272,6 +304,11 @@ export async function handleTelegramWebhook(
         fetcher: dependencies.telegramFetcher
       });
       return jsonResponse({ accepted: true, handled: "status" }, 202);
+    }
+
+    if (command?.name === "groups") {
+      const handled = await sendTelegramGroupSettings({ database: env.DB, maintainerId: maintainer.id, chatId: metadata.chatId, token: env.TELEGRAM_BOT_TOKEN, telegramFetcher: dependencies.telegramFetcher });
+      return jsonResponse({ accepted: true, handled }, 202);
     }
 
     const privateGroupReviewCommand = parsePrivateGroupReviewCommand(metadata.text);
@@ -996,17 +1033,24 @@ function getUpdateMetadata(update: Record<string, unknown>): {
   senderId: number | null;
   text: string | null;
   entities: unknown;
+  groupTitle: string | null;
+  groupUsername: string | null;
+  membershipStatus: string | null;
   updateId: number | null;
 } {
   const callbackQuery = isRecord(update.callback_query) ? update.callback_query : null;
   const callbackMessage = isRecord(callbackQuery?.message) ? callbackQuery.message : null;
-  const message = callbackMessage ?? (isRecord(update.message) ? update.message : null);
-  const from = isRecord(callbackQuery?.from)
+   const message = callbackMessage ?? (isRecord(update.message) ? update.message : null);
+   const membership = isRecord(update.my_chat_member) ? update.my_chat_member : null;
+   const membershipChat = isRecord(membership?.chat) ? membership.chat : null;
+   const membershipFrom = isRecord(membership?.from) ? membership.from : null;
+   const from = isRecord(callbackQuery?.from)
     ? callbackQuery.from
     : isRecord(message?.from)
       ? message.from
-      : null;
-  const chat = isRecord(message?.chat) ? message.chat : null;
+        : membershipFrom;
+  const chat = isRecord(message?.chat) ? message.chat : membershipChat ?? null;
+  const newChatMember = isRecord(membership?.new_chat_member) ? membership.new_chat_member : null;
 
   return {
     callbackData: typeof callbackQuery?.data === "string" ? callbackQuery.data : null,
@@ -1027,6 +1071,9 @@ function getUpdateMetadata(update: Record<string, unknown>): {
     senderId: typeof from?.id === "number" && Number.isSafeInteger(from.id) ? from.id : null,
     text: typeof message?.text === "string" ? message.text : null,
     entities: Array.isArray(message?.entities) ? message.entities : null,
+    groupTitle: typeof chat?.title === "string" ? chat.title : null,
+    groupUsername: typeof chat?.username === "string" ? chat.username : null,
+    membershipStatus: typeof newChatMember?.status === "string" ? newChatMember.status : null,
     updateId:
       typeof update.update_id === "number" && Number.isSafeInteger(update.update_id)
         ? update.update_id

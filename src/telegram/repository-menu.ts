@@ -10,7 +10,9 @@ import {
 } from "../db/telegram-input.ts";
 import {
   editTelegramMessage,
+  MERGEKEEPER_BOT_COMMANDS,
   sendTelegramMessage,
+  setTelegramCommands,
   type TelegramReplyMarkup
 } from "./bot-api.ts";
 
@@ -37,6 +39,7 @@ export async function sendTelegramHelp({
       "MergeKeeper commands",
       "/repo - Repository settings",
       "/status - Connection status",
+      "/groups - Telegram group review settings",
       "/ai - AI provider settings",
       "/mcp - MCP server settings",
       "/group_reviews enable <chat_id> - Enable PR reviews in a group",
@@ -49,11 +52,19 @@ export async function sendTelegramHelp({
         [{ text: "Repository settings", callback_data: `${CALLBACK_PREFIX}owners` }],
         [{ text: "AI provider", callback_data: `${CALLBACK_PREFIX}ai:show` }],
         [{ text: "MCP servers", callback_data: "mk:mcp:owners" }],
-        [{ text: "Status", callback_data: `${CALLBACK_PREFIX}status` }]
+        [{ text: "Status", callback_data: `${CALLBACK_PREFIX}status` }],
+        [{ text: "Telegram groups", callback_data: `${CALLBACK_PREFIX}groups` }]
       ]
     },
     fetcher
   });
+  // Keep Telegram's native slash-command menu synchronized with the help text.
+  // A stale menu is harmless, so a Telegram API failure must not hide help.
+  try {
+    await setTelegramCommands({ token, commands: MERGEKEEPER_BOT_COMMANDS, fetcher });
+  } catch {
+    // The visible help message has already been sent successfully.
+  }
 }
 
 export async function sendRepositoryOwners({
@@ -88,9 +99,10 @@ export async function sendMaintainerStatus({
       `Auto-merge enabled: ${mergeEnabled}`,
       `AI provider: ${aiConfigured ? "configured" : "not configured"}`
     ].join("\n"),
-    replyMarkup: {
-      inline_keyboard: [
-        [{ text: "Repository settings", callback_data: `${CALLBACK_PREFIX}owners` }]
+        replyMarkup: {
+          inline_keyboard: [
+          [{ text: "Repository settings", callback_data: `${CALLBACK_PREFIX}owners` }],
+          [{ text: "Telegram groups", callback_data: `${CALLBACK_PREFIX}groups` }]
       ]
     },
     fetcher
@@ -138,6 +150,10 @@ export async function handleRepositoryMenuCallback({
       fetcher
     });
     return "status";
+  }
+
+  if (data === `${CALLBACK_PREFIX}groups`) {
+    return "group_settings_requested";
   }
 
   const ownerSelection = parseOwnerSelection(data);

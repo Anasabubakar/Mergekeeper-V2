@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   isGroupReviewMention,
   parseGroupReviewPrUrl,
+  parseGroupReviewPrUrls,
   parsePrivateGroupReviewCommand
 } from "../src/telegram/group-review.ts";
 
@@ -13,6 +14,10 @@ test("parses a GitHub PR URL without fetching it", () => {
     pullRequestNumber: 534
   });
   assert.equal(parseGroupReviewPrUrl("https://github.com/owner/repo/issues/4"), null);
+  assert.deepEqual(parseGroupReviewPrUrls("https://github.com/owner/repo/pull/4 https://github.com/owner/repo/pull/5 https://github.com/owner/repo/pull/4"), [
+    { repository: "owner/repo", pullRequestNumber: 4 },
+    { repository: "owner/repo", pullRequestNumber: 5 }
+  ]);
 });
 
 test("requires the exact Telegram mention entity", () => {

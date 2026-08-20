@@ -55,7 +55,7 @@ test("configures a webhook for messages and callback queries", async () => {
   );
 
   assert.deepEqual(await capturedRequest.json(), {
-    allowed_updates: ["message", "callback_query"],
+    allowed_updates: ["message", "callback_query", "my_chat_member"],
     secret_token: "webhook-secret",
     url: "https://mergekeeper-v2.example.workers.dev/webhooks/telegram"
   });

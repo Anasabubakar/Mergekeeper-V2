@@ -38,6 +38,18 @@ export type TelegramBotCommand = {
   description: string;
 };
 
+export const MERGEKEEPER_BOT_COMMANDS: TelegramBotCommand[] = [
+  { command: "start", description: "Open MergeKeeper" },
+  { command: "help", description: "Show all commands" },
+  { command: "status", description: "Show connection status" },
+  { command: "groups", description: "Manage Telegram group reviews" },
+  { command: "repo", description: "Manage repository settings" },
+  { command: "ai", description: "Manage AI provider settings" },
+  { command: "mcp", description: "Manage MCP servers" },
+  { command: "connect", description: "Connect a GitHub installation" },
+  { command: "group_reviews", description: "Enable or disable a group" }
+];
+
 export class TelegramApiError extends Error {
   readonly errorCode: number | null;
 
@@ -76,7 +88,7 @@ export async function setTelegramWebhook({
   token,
   url,
   secretToken,
-  allowedUpdates = ["message", "callback_query"],
+  allowedUpdates = ["message", "callback_query", "my_chat_member"],
   fetcher = fetch
 }: {
   token: string;
