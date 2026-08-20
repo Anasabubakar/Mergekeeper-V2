@@ -118,28 +118,36 @@ export async function handleTelegramWebhook(
     JSON.stringify({
       log: "telegram_webhook_received",
       chatId: metadata.chatId,
-      chatType: metadata.chatType,
+      chatType: metadata.chatType as "group" | "supergroup",
       messageType: metadata.messageType,
       senderId: metadata.senderId,
       updateId: metadata.updateId
     })
   );
 
-  if (metadata.membershipStatus !== null && (metadata.chatType === "group" || metadata.chatType === "supergroup") && metadata.chatId !== null) {
+  const isGroupChat = metadata.chatType === "group" || metadata.chatType === "supergroup";
+  const groupMaintainer = isGroupChat && metadata.senderId !== null
+    ? await findMaintainerByTelegramUserId(env.DB, metadata.senderId)
+    : null;
+  const groupCommand = parseCommand(metadata.text);
+  const groupReviewControlRequest = /^\/mergekeeper(?:@[A-Za-z0-9_]{1,32})?\s+group-reviews\s+(?:on|off|enable|disable)$/i.test(metadata.text?.trim() ?? "");
+  const groupCommandRequest = isGroupChat && groupMaintainer !== null && (metadata.callbackQueryId !== null || (groupCommand !== null && !groupReviewControlRequest));
+
+  if (metadata.membershipStatus !== null && isGroupChat && metadata.chatId !== null) {
     const maintainer = metadata.senderId === null ? null : await findMaintainerByTelegramUserId(env.DB, metadata.senderId);
     await registerTelegramGroupMembership({
       database: env.DB,
       chatId: metadata.chatId,
       title: metadata.groupTitle,
       username: metadata.groupUsername,
-      chatType: metadata.chatType,
+      chatType: metadata.chatType as "group" | "supergroup",
       maintainerId: maintainer?.id,
       active: metadata.membershipStatus === "member" || metadata.membershipStatus === "administrator"
     });
     return jsonResponse({ accepted: true, handled: "group_membership_recorded" }, 202);
   }
 
-  if (metadata.chatType === "group" || metadata.chatType === "supergroup") {
+  if (isGroupChat && !groupCommandRequest) {
     const handled = await handleGroupTelegramMessage({
       database: env.DB,
       env,
@@ -166,10 +174,10 @@ export async function handleTelegramWebhook(
   }
 
   if (
-    metadata.chatType !== "private" ||
+    (metadata.chatType !== "private" && groupMaintainer === null) ||
     metadata.senderId === null ||
     metadata.chatId === null ||
-    metadata.chatId !== metadata.senderId
+    (metadata.chatType === "private" && metadata.chatId !== metadata.senderId)
   ) {
     return jsonResponse({ accepted: true, ignored: "non_private_chat" }, 200);
   }
@@ -178,7 +186,7 @@ export async function handleTelegramWebhook(
   const command = parseCommand(metadata.text);
 
   try {
-    const maintainer = await findMaintainerByTelegramUserId(env.DB, metadata.senderId);
+    const maintainer = groupMaintainer ?? await findMaintainerByTelegramUserId(env.DB, metadata.senderId);
 
     if (maintainer === null) {
       return handleUnclaimedTelegramUser({

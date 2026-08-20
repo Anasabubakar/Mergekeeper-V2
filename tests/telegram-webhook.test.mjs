@@ -178,17 +178,16 @@ test("acknowledges but ignores users without a valid invite", async () => {
   });
 });
 
-test("only handles commands in a maintainer's private chat", async () => {
+test("lets an authorized maintainer use commands in a group", async () => {
+  const messages = [];
   const response = await handleTelegramWebhook(
     createRequest(createUpdate(6276900263, "/status", { chatId: -1001, chatType: "group" })),
-    env
+    { ...env, DB: createDatabase({ firstResults: [rootMaintainer], allResults: [result({ results: [] })] }) },
+    { telegramFetcher: createTelegramFetcher(messages) }
   );
 
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), {
-    accepted: true,
-    ignored: "non_private_chat"
-  });
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { accepted: true, handled: "status" });
 });
 
 test("lets the root maintainer create a single-use invite link", async () => {

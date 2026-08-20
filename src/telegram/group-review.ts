@@ -74,7 +74,12 @@ export async function handleTelegramGroupSettingsCallback({ data, database, main
 export function isGroupReviewMention(text: string, entities: unknown, botUsername: string): boolean {
   if (!Array.isArray(entities)) return false;
   return entities.some((entity) => {
-    if (!isRecord(entity) || entity.type !== "mention" || !Number.isSafeInteger(entity.offset) || !Number.isSafeInteger(entity.length)) return false;
+    if (!isRecord(entity) || !Number.isSafeInteger(entity.offset) || !Number.isSafeInteger(entity.length)) return false;
+    if (entity.type === "text_mention") {
+      const user = isRecord(entity.user) ? entity.user : null;
+      return typeof user?.username === "string" && user.username.toLowerCase() === botUsername.replace(/^@/, "").toLowerCase();
+    }
+    if (entity.type !== "mention") return false;
     const mention = text.slice(entity.offset as number, (entity.offset as number) + (entity.length as number));
     return mention.slice(1).toLowerCase() === botUsername.replace(/^@/, "").toLowerCase();
   });
@@ -129,7 +134,7 @@ export async function handleGroupTelegramMessage({
   const mentioned = isGroupReviewMention(text, entities, botUsername);
   if (!mentioned) return "group_review_ignored";
   const parsed = parseGroupReviewPrUrls(text);
-  const cleaned = text.replace(/https?:\/\/github\.com\/[^\s]+/gi, "").replace(/@[A-Za-z0-9_]{1,32}/g, "").trim();
+  const cleaned = text.replace(/https?:\/\/github\.com\/[^\s]+/gi, "").replace(new RegExp(`@${escapeRegExp(botUsername.replace(/^@/, ""))}`, "ig"), "").trim();
   if (parsed.length === 0 || cleaned.length > 0 || parsed.length > 20) {
     if (messageId !== null) await sendTelegramMessage({ token, chatId, text: "Call me with one or more GitHub PR links only, for example: @MergeKeeperBot https://github.com/owner/repo/pull/123", replyToMessageId: messageId, fetcher: telegramFetcher });
     return "group_review_completed";
@@ -188,4 +193,8 @@ function parseGroupReviewControl(text: string): { enabled: boolean } | null {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
