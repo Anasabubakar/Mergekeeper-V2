@@ -59,7 +59,7 @@ test("shows a command guide for /start", async () => {
   assert.match(messages[0].text, /\/repo - Repository settings/);
   assert.match(messages[0].text, /\/mcp - MCP server settings/);
   assert.match(messages[0].text, /\/groups - Telegram group review settings/);
-  assert.match(messages[0].text, /\/mergekeeper group-reviews on\|off/);
+  assert.match(messages[0].text, /\/mergekeeper-on/);
   assert.match(messages[0].text, /@MergeKeeperBot <PR link>/);
   assert.equal(
     messages[0].reply_markup.inline_keyboard[1][0].callback_data,

@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   isGroupReviewMention,
+  parseGroupReviewControl,
   parseGroupReviewPrUrl,
   parseGroupReviewPrUrls,
   parsePrivateGroupReviewCommand
@@ -30,4 +31,9 @@ test("parses private per-group enablement commands", () => {
   assert.deepEqual(parsePrivateGroupReviewCommand("/group_reviews enable -100123456"), { enabled: true, chatId: -100123456 });
   assert.deepEqual(parsePrivateGroupReviewCommand("/group_reviews disable -100123456"), { enabled: false, chatId: -100123456 });
   assert.equal(parsePrivateGroupReviewCommand("/group_reviews enable"), null);
+});
+
+test("parses the short in-group enablement command", () => {
+  assert.deepEqual(parseGroupReviewControl("/mergekeeper-on"), { enabled: true });
+  assert.deepEqual(parseGroupReviewControl("/mergekeeper-on@MergeKeeperBot"), { enabled: true });
 });

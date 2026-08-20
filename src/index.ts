@@ -34,7 +34,9 @@ export default {
     }
 
     if (url.pathname === "/webhooks/telegram") {
-      return handleTelegramWebhook(request, env);
+      return handleTelegramWebhook(request, env, {
+        waitUntil: (promise) => ctx.waitUntil(promise)
+      });
     }
 
 

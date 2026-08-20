@@ -34,6 +34,7 @@ import {
 } from "./assignment-instruction.ts";
 import {
   answerTelegramCallbackQuery,
+  deleteTelegramMessage,
   sendTelegramMessage,
   setTelegramWebhook
 } from "./bot-api.ts";
@@ -86,6 +87,7 @@ export interface TelegramWebhookDependencies {
   aiFetcher?: typeof fetch;
   githubFetcher?: typeof fetch;
   telegramFetcher?: typeof fetch;
+  waitUntil?: (promise: Promise<void>) => void;
 }
 
 export async function handleTelegramWebhook(
@@ -130,8 +132,19 @@ export async function handleTelegramWebhook(
     ? await findMaintainerByTelegramUserId(env.DB, metadata.senderId)
     : null;
   const groupCommand = parseCommand(metadata.text);
-  const groupReviewControlRequest = /^\/mergekeeper(?:@[A-Za-z0-9_]{1,32})?\s+group-reviews\s+(?:on|off|enable|disable)$/i.test(metadata.text?.trim() ?? "");
+  const groupReviewControlRequest = /^(?:\/mergekeeper(?:@[A-Za-z0-9_]{1,32})?\s+group-reviews\s+(?:on|off|enable|disable)|\/mergekeeper-on(?:@[A-Za-z0-9_]{1,32})?)$/i.test(metadata.text?.trim() ?? "");
   const groupCommandRequest = isGroupChat && groupMaintainer !== null && (metadata.callbackQueryId !== null || (groupCommand !== null && !groupReviewControlRequest));
+  if (isGroupChat && dependencies.waitUntil !== undefined) {
+    dependencies = {
+      ...dependencies,
+      telegramFetcher: createGroupTelegramFetcher({
+        fetcher: dependencies.telegramFetcher,
+        token: env.TELEGRAM_BOT_TOKEN,
+        chatId: metadata.chatId,
+        waitUntil: dependencies.waitUntil
+      })
+    };
+  }
 
   if (metadata.membershipStatus !== null && isGroupChat && metadata.chatId !== null) {
     const maintainer = metadata.senderId === null ? null : await findMaintainerByTelegramUserId(env.DB, metadata.senderId);
@@ -163,7 +176,8 @@ export async function handleTelegramWebhook(
       telegramFetcher: dependencies.telegramFetcher,
       groupTitle: metadata.groupTitle,
       groupUsername: metadata.groupUsername,
-      chatType: metadata.chatType as "group" | "supergroup"
+      chatType: metadata.chatType as "group" | "supergroup",
+      waitUntil: dependencies.waitUntil
     });
     return jsonResponse(
       handled === "group_review_ignored"
@@ -1094,6 +1108,25 @@ function getUpdateMetadata(update: Record<string, unknown>): {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function createGroupTelegramFetcher({ fetcher = fetch, token, chatId, waitUntil }: { fetcher?: typeof fetch; token: string; chatId: number | null; waitUntil: (promise: Promise<void>) => void }): typeof fetch {
+  return async (input, init) => {
+    const response = await fetcher(input, init);
+    const pathname = new URL(input instanceof Request ? input.url : input).pathname;
+    if (chatId !== null && pathname.endsWith("/sendMessage") && response.ok) {
+      const payload = await response.clone().json().catch(() => null) as { result?: { message_id?: unknown } } | null;
+      const messageId = payload?.result?.message_id;
+      if (typeof messageId === "number" && Number.isSafeInteger(messageId)) {
+        waitUntil(new Promise<void>((resolve) => {
+          setTimeout(() => {
+            void deleteTelegramMessage({ token, chatId, messageId, fetcher }).catch(() => undefined).finally(resolve);
+          }, 15_000);
+        }));
+      }
+    }
+    return response;
+  };
 }
 
 function jsonResponse(

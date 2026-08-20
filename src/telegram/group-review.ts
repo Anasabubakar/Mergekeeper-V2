@@ -100,7 +100,8 @@ export async function handleGroupTelegramMessage({
   telegramFetcher,
   groupTitle,
   groupUsername,
-  chatType
+  chatType,
+  waitUntil
 }: {
   database: D1Database;
   env: Pick<Env, "DB" | "GITHUB_APP_ID" | "GITHUB_APP_PRIVATE_KEY" | "GITHUB_WEBHOOK_SECRET" | "AI_CONFIG_ENCRYPTION_KEY" | "TELEGRAM_BOT_TOKEN">;
@@ -117,6 +118,7 @@ export async function handleGroupTelegramMessage({
   groupTitle?: string | null;
   groupUsername?: string | null;
   chatType: "group" | "supergroup";
+  waitUntil?: (promise: Promise<void>) => void;
 }): Promise<"group_review_ignored" | "group_review_completed" | "group_review_configured"> {
   await upsertTelegramGroup(database, { chatId, title: groupTitle, username: groupUsername, chatType });
   if (text === null || senderId === null) return "group_review_ignored";
@@ -128,7 +130,7 @@ export async function handleGroupTelegramMessage({
     await requireTelegramGroupOwnership(database, maintainer.id, chatId);
     await setTelegramGroupReviewEnabled(database, maintainer.id, chatId, groupControl.enabled, groupTitle);
     if (messageId === null) return "group_review_configured";
-    await sendTelegramMessage({ token, chatId, text: `Group reviews ${groupControl.enabled ? "enabled" : "disabled"}.`, replyToMessageId: messageId, fetcher: telegramFetcher });
+    await sendGroupMessage({ token, chatId, text: `Group reviews ${groupControl.enabled ? "enabled" : "disabled"}.`, replyToMessageId: messageId, fetcher: telegramFetcher, waitUntil });
     return "group_review_configured";
   }
   const mentioned = isGroupReviewMention(text, entities, botUsername);
@@ -136,25 +138,36 @@ export async function handleGroupTelegramMessage({
   const parsed = parseGroupReviewPrUrls(text);
   const cleaned = text.replace(/https?:\/\/github\.com\/[^\s]+/gi, "").replace(new RegExp(`@${escapeRegExp(botUsername.replace(/^@/, ""))}`, "ig"), "").trim();
   if (parsed.length === 0 || cleaned.length > 0 || parsed.length > 20) {
-    if (messageId !== null) await sendTelegramMessage({ token, chatId, text: "Call me with one or more GitHub PR links only, for example: @MergeKeeperBot https://github.com/owner/repo/pull/123", replyToMessageId: messageId, fetcher: telegramFetcher });
+    if (messageId !== null) await sendGroupMessage({ token, chatId, text: "Call me with one or more GitHub PR links only, for example: @MergeKeeperBot https://github.com/owner/repo/pull/123", replyToMessageId: messageId, fetcher: telegramFetcher, waitUntil });
     return "group_review_completed";
   }
   const setting = await findEnabledTelegramGroupReview(database, chatId);
   if (setting === null) {
-    if (messageId !== null) await sendTelegramMessage({ token, chatId, text: "Group review is disabled here. A maintainer must enable it with /mergekeeper group-reviews on.", replyToMessageId: messageId, fetcher: telegramFetcher });
+    if (messageId !== null) await sendGroupMessage({ token, chatId, text: "Group review is disabled here. A maintainer must enable it with /mergekeeper-on.", replyToMessageId: messageId, fetcher: telegramFetcher, waitUntil });
     return "group_review_completed";
   }
   if (messageId === null) return "group_review_ignored";
   await sendTelegramTypingAction({ token, chatId, fetcher: telegramFetcher }).catch(() => undefined);
   const heartbeat = setInterval(() => { void sendTelegramTypingAction({ token, chatId, fetcher: telegramFetcher }).catch(() => undefined); }, 4000);
-  try {
-    const verdicts: string[] = [];
-    for (const item of parsed) verdicts.push(await reviewOneGroupPullRequest({ database, env, settingMaintainerId: setting.maintainer_id, repositoryReference: item.repository, pullRequestNumber: item.pullRequestNumber, chatId, messageId, githubFetcher, aiFetcher, telegramFetcher }));
-    await sendTelegramMessage({ token, chatId, text: verdicts.join("\n"), replyToMessageId: messageId, fetcher: telegramFetcher });
-  } finally {
-    clearInterval(heartbeat);
+  const process = (async () => {
+    try {
+      const verdicts: string[] = [];
+      for (const item of parsed) verdicts.push(await reviewOneGroupPullRequest({ database, env, settingMaintainerId: setting.maintainer_id, repositoryReference: item.repository, pullRequestNumber: item.pullRequestNumber, chatId, messageId, githubFetcher, aiFetcher, telegramFetcher }));
+      await sendGroupMessage({ token, chatId, text: verdicts.join("\n"), replyToMessageId: messageId, fetcher: telegramFetcher, waitUntil });
+    } finally {
+      clearInterval(heartbeat);
+    }
+  })();
+  if (waitUntil !== undefined) {
+    waitUntil(process);
+    return "group_review_completed";
   }
+  await process;
   return "group_review_completed";
+}
+
+async function sendGroupMessage({ token, chatId, text, replyToMessageId, fetcher, waitUntil }: { token: string; chatId: number; text: string; replyToMessageId?: number; fetcher?: typeof fetch; waitUntil?: (promise: Promise<void>) => void }): Promise<void> {
+  await sendTelegramMessage({ token, chatId, text, replyToMessageId, fetcher });
 }
 
 async function reviewOneGroupPullRequest({ database, env, settingMaintainerId, repositoryReference, pullRequestNumber, githubFetcher, aiFetcher, telegramFetcher }: { database: D1Database; env: Pick<Env, "DB" | "GITHUB_APP_ID" | "GITHUB_APP_PRIVATE_KEY" | "GITHUB_WEBHOOK_SECRET" | "AI_CONFIG_ENCRYPTION_KEY" | "TELEGRAM_BOT_TOKEN">; settingMaintainerId: number; repositoryReference: string; pullRequestNumber: number; chatId: number; messageId: number; githubFetcher?: typeof fetch; aiFetcher?: typeof fetch; telegramFetcher?: typeof fetch }): Promise<string> {
@@ -185,7 +198,8 @@ async function requireTelegramGroupOwnership(database: D1Database, maintainerId:
   if (group?.maintainer_id !== maintainerId) throw new TypeError("Telegram group belongs to another maintainer");
 }
 
-function parseGroupReviewControl(text: string): { enabled: boolean } | null {
+export function parseGroupReviewControl(text: string): { enabled: boolean } | null {
+  if (/^\/mergekeeper-on(?:@[A-Za-z0-9_]{1,32})?$/i.test(text.trim())) return { enabled: true };
   const match = /^\/mergekeeper(?:@[A-Za-z0-9_]{1,32})?\s+group-reviews\s+(on|off|enable|disable)$/i.exec(text.trim());
   if (match === null) return null;
   return { enabled: match[1].toLowerCase() === "on" || match[1].toLowerCase() === "enable" };
