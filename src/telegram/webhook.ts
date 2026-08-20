@@ -34,7 +34,8 @@ import {
 } from "./assignment-instruction.ts";
 import {
   answerTelegramCallbackQuery,
-  sendTelegramMessage
+  sendTelegramMessage,
+  setTelegramWebhook
 } from "./bot-api.ts";
 import {
   handleRepositoryMenuCallback,
@@ -291,6 +292,7 @@ export async function handleTelegramWebhook(
         chatId: metadata.chatId,
         fetcher: dependencies.telegramFetcher
       });
+      await syncTelegramWebhook(request, env, dependencies.telegramFetcher);
       return jsonResponse({ accepted: true, handled: command.name === "start" ? "start" : "help" }, 202);
     }
 
@@ -308,6 +310,7 @@ export async function handleTelegramWebhook(
 
     if (command?.name === "groups") {
       const handled = await sendTelegramGroupSettings({ database: env.DB, maintainerId: maintainer.id, chatId: metadata.chatId, token: env.TELEGRAM_BOT_TOKEN, telegramFetcher: dependencies.telegramFetcher });
+      await syncTelegramWebhook(request, env, dependencies.telegramFetcher);
       return jsonResponse({ accepted: true, handled }, 202);
     }
 
@@ -1099,4 +1102,17 @@ function jsonResponse(
 interface TelegramCommand {
   name: string;
   argument: string | null;
+}
+
+async function syncTelegramWebhook(request: Request, env: TelegramWebhookEnv, fetcher?: typeof fetch): Promise<void> {
+  try {
+    await setTelegramWebhook({
+      token: env.TELEGRAM_BOT_TOKEN,
+      url: `${new URL(request.url).origin}/webhooks/telegram`,
+      secretToken: env.TELEGRAM_WEBHOOK_SECRET,
+      fetcher
+    });
+  } catch {
+    // The current update remains valid even if Telegram rejects a configuration refresh.
+  }
 }
