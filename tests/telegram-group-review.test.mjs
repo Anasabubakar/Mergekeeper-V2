@@ -21,10 +21,15 @@ test("parses a GitHub PR URL without fetching it", () => {
   ]);
 });
 
-test("requires the exact Telegram mention entity", () => {
+test("falls back to the explicit bot username when the mention entity is malformed", () => {
   const text = "@MergeKeeperBot https://github.com/owner/repo/pull/4";
   assert.equal(isGroupReviewMention(text, [{ type: "mention", offset: 0, length: 15 }], "MergeKeeperBot"), true);
-  assert.equal(isGroupReviewMention(text, [{ type: "mention", offset: 0, length: 11 }], "MergeKeeperBot"), false);
+  assert.equal(isGroupReviewMention(text, [{ type: "mention", offset: 0, length: 11 }], "MergeKeeperBot"), true);
+});
+
+test("accepts the explicit bot username when Telegram omits mention entities", () => {
+  assert.equal(isGroupReviewMention("@MergeKeeperBot https://github.com/owner/repo/pull/4", null, "MergeKeeperBot"), true);
+  assert.equal(isGroupReviewMention("@DifferentBot https://github.com/owner/repo/pull/4", null, "MergeKeeperBot"), false);
 });
 
 test("parses private per-group enablement commands", () => {

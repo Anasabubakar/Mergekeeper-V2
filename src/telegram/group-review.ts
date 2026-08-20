@@ -72,8 +72,7 @@ export async function handleTelegramGroupSettingsCallback({ data, database, main
 }
 
 export function isGroupReviewMention(text: string, entities: unknown, botUsername: string): boolean {
-  if (!Array.isArray(entities)) return false;
-  return entities.some((entity) => {
+  const entityMention = Array.isArray(entities) && entities.some((entity) => {
     if (!isRecord(entity) || !Number.isSafeInteger(entity.offset) || !Number.isSafeInteger(entity.length)) return false;
     if (entity.type === "text_mention") {
       const user = isRecord(entity.user) ? entity.user : null;
@@ -83,6 +82,9 @@ export function isGroupReviewMention(text: string, entities: unknown, botUsernam
     const mention = text.slice(entity.offset as number, (entity.offset as number) + (entity.length as number));
     return mention.slice(1).toLowerCase() === botUsername.replace(/^@/, "").toLowerCase();
   });
+  if (entityMention) return true;
+  const username = botUsername.replace(/^@/, "");
+  return new RegExp(`(?:^|\\s)@${escapeRegExp(username)}(?=\\s|$|[.,:;!?])`, "i").test(text);
 }
 
 export async function handleGroupTelegramMessage({
@@ -137,6 +139,7 @@ export async function handleGroupTelegramMessage({
   if (!mentioned) return "group_review_ignored";
   const parsed = parseGroupReviewPrUrls(text);
   const cleaned = text.replace(/https?:\/\/github\.com\/[^\s]+/gi, "").replace(new RegExp(`@${escapeRegExp(botUsername.replace(/^@/, ""))}`, "ig"), "").trim();
+  console.log(JSON.stringify({ log: "telegram_group_review_trigger_check", chatId, messageId, mentioned, parsedCount: parsed.length, cleanedLength: cleaned.length }));
   if (parsed.length === 0 || cleaned.length > 0 || parsed.length > 20) {
     if (messageId !== null) await sendGroupMessage({ token, chatId, text: "Call me with one or more GitHub PR links only, for example: @MergeKeeperBot https://github.com/owner/repo/pull/123", replyToMessageId: messageId, fetcher: telegramFetcher, waitUntil });
     return "group_review_completed";
@@ -149,6 +152,7 @@ export async function handleGroupTelegramMessage({
   if (messageId === null) return "group_review_ignored";
   console.log(JSON.stringify({ log: "telegram_group_review_started", chatId, messageId, maintainerId: setting.maintainer_id, prs: parsed }));
   await sendTelegramTypingAction({ token, chatId, fetcher: telegramFetcher }).catch(() => undefined);
+  await sendGroupMessage({ token, chatId, text: `Review started for ${parsed.length} PR${parsed.length === 1 ? "" : "s"}.`, replyToMessageId: messageId, fetcher: telegramFetcher, waitUntil });
   const heartbeat = setInterval(() => { void sendTelegramTypingAction({ token, chatId, fetcher: telegramFetcher }).catch(() => undefined); }, 4000);
   const process = (async () => {
     try {
