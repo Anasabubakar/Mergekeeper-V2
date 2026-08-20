@@ -147,6 +147,7 @@ export async function handleGroupTelegramMessage({
     return "group_review_completed";
   }
   if (messageId === null) return "group_review_ignored";
+  console.log(JSON.stringify({ log: "telegram_group_review_started", chatId, messageId, maintainerId: setting.maintainer_id, prs: parsed }));
   await sendTelegramTypingAction({ token, chatId, fetcher: telegramFetcher }).catch(() => undefined);
   const heartbeat = setInterval(() => { void sendTelegramTypingAction({ token, chatId, fetcher: telegramFetcher }).catch(() => undefined); }, 4000);
   const process = (async () => {
@@ -154,6 +155,9 @@ export async function handleGroupTelegramMessage({
       const verdicts: string[] = [];
       for (const item of parsed) verdicts.push(await reviewOneGroupPullRequest({ database, env, settingMaintainerId: setting.maintainer_id, repositoryReference: item.repository, pullRequestNumber: item.pullRequestNumber, chatId, messageId, githubFetcher, aiFetcher, telegramFetcher }));
       await sendGroupMessage({ token, chatId, text: verdicts.join("\n"), replyToMessageId: messageId, fetcher: telegramFetcher, waitUntil });
+    } catch (error) {
+      console.error(JSON.stringify({ log: "telegram_group_review_failed", chatId, messageId, message: error instanceof Error ? error.message : "unknown_error" }));
+      await sendGroupMessage({ token, chatId, text: "The review could not be started. Check the PR and Worker logs.", replyToMessageId: messageId, fetcher: telegramFetcher, waitUntil }).catch(() => undefined);
     } finally {
       clearInterval(heartbeat);
     }

@@ -1115,13 +1115,18 @@ function createGroupTelegramFetcher({ fetcher = fetch, token, chatId, waitUntil 
     const response = await fetcher(input, init);
     const pathname = new URL(input instanceof Request ? input.url : input).pathname;
     if (chatId !== null && pathname.endsWith("/sendMessage") && response.ok) {
+      let requestBody: { chat_id?: unknown } | null = null;
+      if (typeof init?.body === "string") {
+        try { requestBody = JSON.parse(init.body) as { chat_id?: unknown }; } catch { return response; }
+      }
+      if (requestBody?.chat_id !== chatId && String(requestBody?.chat_id) !== String(chatId)) return response;
       const payload = await response.clone().json().catch(() => null) as { result?: { message_id?: unknown } } | null;
       const messageId = payload?.result?.message_id;
       if (typeof messageId === "number" && Number.isSafeInteger(messageId)) {
         waitUntil(new Promise<void>((resolve) => {
           setTimeout(() => {
             void deleteTelegramMessage({ token, chatId, messageId, fetcher }).catch(() => undefined).finally(resolve);
-          }, 15_000);
+          }, 60_000);
         }));
       }
     }
