@@ -4,10 +4,57 @@ const GITHUB_API_URL = "https://api.github.com";
 const GITHUB_API_VERSION = "2026-03-10";
 const GITHUB_USER_AGENT = "MergeKeeper/2";
 const MAX_GITHUB_DIFF_BYTES = 128 * 1024;
+const MAX_GITHUB_PR_RESPONSE_BYTES = 512 * 1024;
 
 export interface GitHubPullRequestDiff {
   text: string;
   truncated: boolean;
+}
+
+export interface GitHubPullRequestReviewContext {
+  id: number;
+  number: number;
+  title: string;
+  body: string | null;
+  userLogin: string;
+  userId: number | null;
+  headSha: string;
+  baseRef: string;
+}
+
+export async function getGitHubPullRequestReviewContext({
+  owner,
+  repository,
+  pullRequestNumber,
+  token,
+  fetcher = fetch
+}: {
+  owner: string;
+  repository: string;
+  pullRequestNumber: number;
+  token: string;
+  fetcher?: typeof fetch;
+}): Promise<GitHubPullRequestReviewContext> {
+  assertRepositorySegment(owner, "GitHub repository owner");
+  assertRepositorySegment(repository, "GitHub repository name");
+  assertPositiveSafeInteger(pullRequestNumber, "GitHub pull request number");
+  if (token.length === 0) throw new TypeError("GitHub installation token is required");
+  const response = await fetcher(
+    `${GITHUB_API_URL}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/pulls/${pullRequestNumber}`,
+    { method: "GET", headers: { ...githubJsonHeaders(token) } }
+  );
+  const payload = await readJsonResponse(response);
+  if (!response.ok) {
+    const detail = typeof payload?.message === "string" ? ": " + payload.message : "";
+    throw new GitHubApiError("GitHub pull request lookup failed with " + response.status + detail, response.status, response.headers.get("x-github-request-id"));
+  }
+  const user = isRecord(payload?.user) ? payload.user : null;
+  const head = isRecord(payload?.head) ? payload.head : null;
+  const base = isRecord(payload?.base) ? payload.base : null;
+  if (payload === null || !isPositiveSafeInteger(payload.id) || payload.number !== pullRequestNumber || typeof payload.title !== "string" || payload.title.length === 0 || (payload.body !== null && typeof payload.body !== "string") || typeof user?.login !== "string" || user.login.length === 0 || (user.id !== undefined && !isPositiveSafeInteger(user.id)) || typeof head?.sha !== "string" || head.sha.length === 0 || typeof base?.ref !== "string" || base.ref.length === 0) {
+    throw new GitHubApiError("GitHub pull request lookup response was malformed", response.status, response.headers.get("x-github-request-id"));
+  }
+  return { id: payload.id, number: payload.number, title: payload.title, body: payload.body as string | null, userLogin: user.login, userId: typeof user.id === "number" ? user.id : null, headSha: head.sha, baseRef: base.ref };
 }
 
 export async function getGitHubPullRequestDiff({
@@ -157,16 +204,58 @@ function decodeChunks(chunks: Uint8Array[], totalBytes: number): string {
   return new TextDecoder().decode(body);
 }
 
+async function readJsonResponse(response: Response): Promise<Record<string, unknown> | null> {
+  const body = await readBoundedBody(response, MAX_GITHUB_PR_RESPONSE_BYTES);
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(body));
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readBoundedBody(response: Response, limit: number): Promise<ArrayBuffer> {
+  const declaredLength = response.headers.get("content-length");
+  if (declaredLength !== null && Number.isFinite(Number.parseInt(declaredLength, 10)) && Number.parseInt(declaredLength, 10) > limit) {
+    await response.body?.cancel();
+    throw new GitHubApiError("GitHub pull request response exceeded the size limit", response.status, response.headers.get("x-github-request-id"));
+  }
+  if (response.body === null) return new ArrayBuffer(0);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  while (true) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    totalBytes += chunk.value.byteLength;
+    if (totalBytes > limit) {
+      await reader.cancel();
+      throw new GitHubApiError("GitHub pull request response exceeded the size limit", response.status, response.headers.get("x-github-request-id"));
+    }
+    chunks.push(chunk.value);
+  }
+  const encoded = new TextEncoder().encode(decodeChunks(chunks, totalBytes));
+  return encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) as ArrayBuffer;
+}
+
 function assertRepositorySegment(value: string, label: string): void {
   if (value.length === 0 || value.includes("/") || /\s/.test(value)) {
     throw new TypeError(label + " must be a non-empty path segment");
   }
 }
 
+function githubJsonHeaders(token: string): Record<string, string> {
+  return { accept: "application/vnd.github+json", authorization: "Bearer " + token, "user-agent": GITHUB_USER_AGENT, "x-github-api-version": GITHUB_API_VERSION };
+}
+
 function assertPositiveSafeInteger(value: number, label: string): void {
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new TypeError(label + " must be a positive integer");
   }
+}
+
+function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

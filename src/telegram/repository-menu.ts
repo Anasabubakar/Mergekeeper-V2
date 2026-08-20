@@ -39,6 +39,8 @@ export async function sendTelegramHelp({
       "/status - Connection status",
       "/ai - AI provider settings",
       "/mcp - MCP server settings",
+      "/group_reviews enable <chat_id> - Enable PR reviews in a group",
+      "/group_reviews disable <chat_id> - Disable PR reviews in a group",
       "/connect - Connect a GitHub installation",
       "/help - Show this guide"
     ].join("\n"),

@@ -123,6 +123,52 @@ export async function reviewPullRequest({
   return validateReviewResult(parsed);
 }
 
+export async function composeGroupVerdict({
+  provider,
+  repository,
+  pullRequestNumber,
+  status,
+  reviewSummary,
+  fetcher = fetch
+}: {
+  provider: AiProviderConfig;
+  repository: string;
+  pullRequestNumber: number;
+  status: string;
+  reviewSummary: string;
+  fetcher?: typeof fetch;
+}): Promise<string> {
+  const responseFormat = provider.responseFormat ?? "openai_chat";
+  const endpoint = createProviderEndpoint(provider, responseFormat);
+  const instruction = "Write the short group verdict for this MergeKeeper PR review. State what happened and why in one or two concise sentences. Use the supplied status and review summary; do not invent facts, list findings, or address the group. Return plain text only.";
+  const input = JSON.stringify({ repository, pullRequestNumber, status, reviewSummary });
+  let response: Response;
+  try {
+    response = await fetcher(endpoint, {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        authorization: "Bearer " + provider.apiKey,
+        "content-type": "application/json",
+        ...(responseFormat === "anthropic_messages" ? { "anthropic-version": "2023-06-01" } : {}),
+        "user-agent": MERGEKEEPER_USER_AGENT
+      },
+      body: JSON.stringify(responseFormat === "anthropic_messages"
+        ? { model: provider.model, max_tokens: 220, system: instruction, messages: [{ role: "user", content: input }] }
+        : { model: provider.model, max_tokens: 220, messages: [{ role: "system", content: instruction }, { role: "user", content: input }] }),
+      signal: AbortSignal.timeout(AI_PROVIDER_TIMEOUT_MS)
+    });
+  } catch (error) {
+    if (error instanceof DOMException && (error.name === "AbortError" || error.name === "TimeoutError")) throw new AiProviderError("AI provider group verdict request timed out", 408);
+    throw error;
+  }
+  const payload = await readJsonResponse(response);
+  if (!response.ok) throw new AiProviderError("AI provider group verdict request failed with " + response.status, response.status);
+  const content = extractProviderText(payload, responseFormat)?.replace(/[\r\n]+/g, " ").trim();
+  if (content === undefined || content === null || content.length === 0 || content.length > 500) throw new AiProviderError("AI provider group verdict response was malformed");
+  return content;
+}
+
 function buildSystemPrompt(reviewStrictness: ReviewStrictness): string {
   const strictnessInstruction =
     reviewStrictness === "strict"

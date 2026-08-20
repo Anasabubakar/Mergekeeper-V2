@@ -55,6 +55,7 @@ import { parseMaintainerControl, type MaintainerControl } from "./maintainer-con
 import { handleConversationalTelegramMessage } from "./conversation-agent.ts";
 import { parsePullRequestActionCommand } from "./pull-request-action-command.ts";
 import { handlePullRequestAction } from "./pull-request-action.ts";
+import { handleGroupTelegramMessage, handlePrivateGroupReviewCommand, parsePrivateGroupReviewCommand } from "./group-review.ts";
 
 const MAX_TELEGRAM_PAYLOAD_BYTES = 1024 * 1024;
 const TELEGRAM_SECRET_HEADER = "x-telegram-bot-api-secret-token";
@@ -70,6 +71,7 @@ type TelegramWebhookEnv = Pick<
   | "DB"
   | "GITHUB_APP_ID"
   | "GITHUB_APP_PRIVATE_KEY"
+  | "GITHUB_WEBHOOK_SECRET"
   | "GITHUB_APP_SLUG"
   | "TELEGRAM_BOT_TOKEN"
   | "TELEGRAM_BOT_USERNAME"
@@ -80,6 +82,7 @@ type TelegramWebhookEnv = Pick<
 
 export interface TelegramWebhookDependencies {
   now?: Date;
+  aiFetcher?: typeof fetch;
   githubFetcher?: typeof fetch;
   telegramFetcher?: typeof fetch;
 }
@@ -120,6 +123,29 @@ export async function handleTelegramWebhook(
       updateId: metadata.updateId
     })
   );
+
+  if (metadata.chatType === "group" || metadata.chatType === "supergroup") {
+    const handled = await handleGroupTelegramMessage({
+      database: env.DB,
+      env,
+      chatId: metadata.chatId as number,
+      messageId: metadata.messageId,
+      senderId: metadata.senderId,
+      text: metadata.text,
+      entities: metadata.entities,
+      botUsername: env.TELEGRAM_BOT_USERNAME,
+      token: env.TELEGRAM_BOT_TOKEN,
+      githubFetcher: dependencies.githubFetcher,
+      aiFetcher: dependencies.aiFetcher,
+      telegramFetcher: dependencies.telegramFetcher
+    });
+    return jsonResponse(
+      handled === "group_review_ignored"
+        ? { accepted: true, ignored: "non_private_chat" }
+        : { accepted: true, handled },
+      handled === "group_review_ignored" ? 200 : 202
+    );
+  }
 
   if (
     metadata.chatType !== "private" ||
@@ -246,6 +272,19 @@ export async function handleTelegramWebhook(
         fetcher: dependencies.telegramFetcher
       });
       return jsonResponse({ accepted: true, handled: "status" }, 202);
+    }
+
+    const privateGroupReviewCommand = parsePrivateGroupReviewCommand(metadata.text);
+    if (privateGroupReviewCommand !== null) {
+      const handled = await handlePrivateGroupReviewCommand({
+        database: env.DB,
+        maintainerId: maintainer.id,
+        chatId: metadata.chatId,
+        command: privateGroupReviewCommand,
+        token: env.TELEGRAM_BOT_TOKEN,
+        telegramFetcher: dependencies.telegramFetcher
+      });
+      return jsonResponse({ accepted: true, handled }, 202);
     }
 
     if (command?.name === "mcp") {
@@ -956,6 +995,7 @@ function getUpdateMetadata(update: Record<string, unknown>): {
   messageType: string | null;
   senderId: number | null;
   text: string | null;
+  entities: unknown;
   updateId: number | null;
 } {
   const callbackQuery = isRecord(update.callback_query) ? update.callback_query : null;
@@ -986,6 +1026,7 @@ function getUpdateMetadata(update: Record<string, unknown>): {
           : "message",
     senderId: typeof from?.id === "number" && Number.isSafeInteger(from.id) ? from.id : null,
     text: typeof message?.text === "string" ? message.text : null,
+    entities: Array.isArray(message?.entities) ? message.entities : null,
     updateId:
       typeof update.update_id === "number" && Number.isSafeInteger(update.update_id)
         ? update.update_id

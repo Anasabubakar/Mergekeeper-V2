@@ -31,7 +31,7 @@ import { sendTelegramMessage } from "../telegram/bot-api.ts";
 import { createGitHubInstallationToken } from "./app-auth.ts";
 import { getGitHubIssue } from "./issue-client.ts";
 import { extractLinkedIssueNumbers } from "./linked-issues.ts";
-import { getGitHubPullRequestDiff } from "./pull-request-client.ts";
+import { getGitHubPullRequestDiff, getGitHubPullRequestReviewContext } from "./pull-request-client.ts";
 import {
   createGitHubIssueComment,
   createGitHubPullRequestReview
@@ -87,6 +87,34 @@ export interface GitHubWebhookDependencies {
   githubFetcher?: typeof fetch;
   telegramFetcher?: typeof fetch;
   waitUntil?: (promise: Promise<void>) => void;
+}
+
+export async function reviewPullRequestOnDemand({
+  env,
+  repository,
+  pullRequestNumber,
+  delivery,
+  githubFetcher,
+  aiFetcher,
+  telegramFetcher
+}: {
+  env: GitHubWebhookEnv;
+  repository: { owner: string; name: string; fullName: string; repositoryId: number; installationId: number };
+  pullRequestNumber: number;
+  delivery: string;
+  githubFetcher?: typeof fetch;
+  aiFetcher?: typeof fetch;
+  telegramFetcher?: typeof fetch;
+}): Promise<void> {
+  if (env.GITHUB_APP_ID === undefined || env.GITHUB_APP_PRIVATE_KEY === undefined) throw new Error("GitHub App authentication is unavailable");
+  const installationToken = await createGitHubInstallationToken({ appId: env.GITHUB_APP_ID, installationId: repository.installationId, privateKey: env.GITHUB_APP_PRIVATE_KEY, fetcher: githubFetcher });
+  const pullRequest = await getGitHubPullRequestReviewContext({ owner: repository.owner, repository: repository.name, pullRequestNumber, token: installationToken.token, fetcher: githubFetcher });
+  await handlePullRequestEvent({
+    action: "synchronize",
+    installation: { id: repository.installationId },
+    repository: { id: repository.repositoryId, name: repository.name, full_name: repository.fullName, owner: { login: repository.owner } },
+    pull_request: { id: pullRequest.id, number: pullRequest.number, title: pullRequest.title, body: pullRequest.body, user: { login: pullRequest.userLogin, id: pullRequest.userId }, head: { sha: pullRequest.headSha }, base: { ref: pullRequest.baseRef } }
+  }, env, delivery, aiFetcher, githubFetcher, telegramFetcher);
 }
 
 export async function handleGitHubWebhook(

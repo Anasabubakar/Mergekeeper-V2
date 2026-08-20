@@ -107,12 +107,14 @@ export async function sendTelegramMessage({
   token,
   chatId,
   text,
+  replyToMessageId,
   replyMarkup,
   fetcher = fetch
 }: {
   token: string;
   chatId: number | string;
   text: string;
+  replyToMessageId?: number;
   replyMarkup?: TelegramReplyMarkup;
   fetcher?: typeof fetch;
 }): Promise<{ messageId: number }> {
@@ -122,6 +124,7 @@ export async function sendTelegramMessage({
     body: {
       chat_id: chatId,
       text,
+      ...(replyToMessageId === undefined ? {} : { reply_to_message_id: replyToMessageId }),
       ...(replyMarkup === undefined ? {} : { reply_markup: replyMarkup })
     },
     fetcher
