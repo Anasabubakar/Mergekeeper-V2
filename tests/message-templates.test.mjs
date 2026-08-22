@@ -12,11 +12,12 @@ test("formats the fixed new PR notification", () => {
   assert.equal(
     formatTelegramNewPr({
       repository: "example-org/example-repo",
+      pullRequestNumber: 73,
       issueNumber: 42,
       issueTitle: "Keep review state across webhook deliveries",
       contributor: "octocat"
     }),
-    " New PR — example-org/example-repo\nIssue: #42 — Keep review state across webhook deliveries\nOpened by: octocat"
+    " New PR — example-org/example-repo\nPR: #73\nIssue: #42 — Keep review state across webhook deliveries\nOpened by: octocat"
   );
 });
 

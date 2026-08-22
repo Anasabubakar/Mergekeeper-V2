@@ -1,11 +1,13 @@
 export function formatTelegramNewPr(input: {
   repository: string;
+  pullRequestNumber: number;
   issueNumber: number;
   issueTitle: string;
   contributor: string;
 }): string {
   return [
     " New PR — " + singleLine(input.repository),
+    "PR: #" + input.pullRequestNumber,
     "Issue: #" + input.issueNumber + " — " + singleLine(input.issueTitle),
     "Opened by: " + singleLine(input.contributor)
   ].join("\n");

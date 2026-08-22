@@ -547,7 +547,8 @@ async function handlePullRequestEvent(
           pullRequestNumber +
           "\nOpened by: " +
           openerHandle +
-          "\nNo linked issue found. Link an issue before review.",
+          "\nNo linked issue found. The PR remains open and no review or merge action was taken." +
+          "\nWhat should I do? Link an issue on GitHub, or reply with a hold, comment, or explicit merge-override instruction.",
         fetcher: telegramFetcher
       });
       await completeDelivery(env.KV, deliveryKey);
@@ -688,6 +689,7 @@ async function handlePullRequestEvent(
         chatId: installationOwner.telegramUserId,
         text: formatTelegramNewPr({
           repository: fullName,
+          pullRequestNumber,
           issueNumber: issue.number,
           issueTitle: issue.title,
           contributor: openerHandle
@@ -904,7 +906,9 @@ async function handlePullRequestEvent(
         openerGitHubId,
         status: "review_failed",
         scopeCheckResult: "pending",
-        reviewSummary: "Automated review failed and requires another event or manual retry.",
+        reviewSummary: providerError === null
+          ? "Automated review failed and requires another event or manual retry."
+          : `Automated review failed: ${providerError.message}`,
         assignmentStatus,
         lastDeliveryId: delivery
       });
@@ -916,7 +920,7 @@ async function handlePullRequestEvent(
           fullName +
           " #" +
           pullRequestNumber +
-          "\nAutomated review failed. No approval or merge action was taken.",
+          "\n" + (providerError === null ? "Automated review failed." : providerError.message) + " No approval or merge action was taken.",
         fetcher: telegramFetcher
       });
     }
