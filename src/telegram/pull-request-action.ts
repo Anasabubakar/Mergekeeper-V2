@@ -221,6 +221,9 @@ async function handleMerge({
   if (!reviewOverride && (event === null || event.last_reviewed_head_sha === null)) {
     return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} has no completed MergeKeeper review.`);
   }
+  if (!reviewOverride && event !== null && event.scope_check_result !== "in_scope") {
+    return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} did not receive an in-scope review.`);
+  }
   if (!reviewOverride && event !== null && event.last_reviewed_head_sha !== state.headSha) {
     return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} changed after its last review.`);
   }

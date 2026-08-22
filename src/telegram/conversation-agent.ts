@@ -387,6 +387,31 @@ async function applyActions({
     } else if (action.kind === "merge_batch") {
       const results = [];
       for (const pullRequestNumber of action.pullRequestNumbers) {
+        if (action.reviewOverride !== true) {
+          await reviewPullRequestOnDemand({
+            env: {
+              DB: database,
+              GITHUB_APP_ID: githubAppId as Env["GITHUB_APP_ID"],
+              GITHUB_APP_PRIVATE_KEY: githubPrivateKey,
+              GITHUB_WEBHOOK_SECRET: githubWebhookSecret,
+              AI_CONFIG_ENCRYPTION_KEY: encryptionKey,
+              TELEGRAM_BOT_TOKEN: telegramToken
+            },
+            repository: {
+              owner: repository.owner,
+              name: repository.name,
+              fullName: repository.full_name,
+              repositoryId: repository.github_repository_id,
+              installationId: repository.github_installation_id
+            },
+            pullRequestNumber,
+            delivery: `telegram-review:${repository.id}:${pullRequestNumber}:${Date.now()}`,
+            githubFetcher,
+            aiFetcher: aiFetcher ?? fetch,
+            telegramFetcher
+          });
+        }
+
         const result = await executePullRequestAction({
           command: {
             kind: "merge",
