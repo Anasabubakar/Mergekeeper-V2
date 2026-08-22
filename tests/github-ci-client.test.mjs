@@ -70,6 +70,53 @@ test("accepts successful check runs when no legacy statuses exist", async () => 
   assert.deepEqual(result, { state: "passing", checkCount: 1 });
 });
 
+test("ignores only a Vercel authorization failure", async () => {
+  const result = await getGitHubCiStatus({
+    owner: "example-org",
+    repository: "example-repo",
+    ref: "abc123",
+    token,
+    fetcher: async (input) =>
+      String(input).includes("/check-runs")
+        ? Response.json({ total_count: 1, check_runs: [{ status: "completed", conclusion: "success" }] })
+        : Response.json({
+            state: "failure",
+            total_count: 1,
+            statuses: [{
+              context: "Vercel",
+              state: "failure",
+              description: "Authorization required to deploy.",
+              target_url: "https://vercel.com/git/authorize"
+            }]
+          })
+  });
+
+  assert.deepEqual(result, {
+    state: "passing",
+    checkCount: 2,
+    ignoredFailures: ["Vercel authorization"]
+  });
+});
+
+test("keeps real failing statuses as blockers", async () => {
+  const result = await getGitHubCiStatus({
+    owner: "example-org",
+    repository: "example-repo",
+    ref: "abc123",
+    token,
+    fetcher: async (input) =>
+      String(input).includes("/check-runs")
+        ? Response.json({ total_count: 1, check_runs: [{ status: "completed", conclusion: "success" }] })
+        : Response.json({
+            state: "failure",
+            total_count: 1,
+            statuses: [{ context: "CI", state: "failure", description: "Tests failed", target_url: "https://github.com" }]
+          })
+  });
+
+  assert.deepEqual(result, { state: "failing", checkCount: 2 });
+});
+
 test("prioritizes failing checks over pending checks", async () => {
   const result = await getGitHubCiStatus({
     owner: "example-org",

@@ -4,7 +4,7 @@ import type { ReviewStrictness } from "../db/operations.ts";
 
 const MAX_PROVIDER_RESPONSE_BYTES = 1024 * 1024;
 const MAX_REVIEW_INPUT_CHARACTERS = 160_000;
-const AI_PROVIDER_TIMEOUT_MS = 20_000;
+const AI_PROVIDER_TIMEOUT_MS = 45_000;
 const MERGEKEEPER_USER_AGENT = "MergeKeeper/2";
 
 export type ReviewScope = "in_scope" | "out_of_scope";

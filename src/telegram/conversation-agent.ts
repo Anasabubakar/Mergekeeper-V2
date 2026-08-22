@@ -222,7 +222,7 @@ async function runConversationAgent(
     "If required context is still ambiguous, ask a clarifying question and return no actions.",
     "Merge, close, and comment actions are allowed only when the maintainer clearly requests them and supplies an unambiguous repository and PR.",
     'Reply naturally in plain text for ordinary conversation. When an explicit action is requested, you may instead return raw JSON without Markdown fences: {"reply":string,"actions":array}.',
-    'Allowed actions: scope {kind,repository,issueNumber,note}; prioritize {kind,repository,issueNumber}; hold/release_hold/status/merge/close/review {kind,repository,pullRequestNumber,mergeAfter?,reviewOverride?,mergeMethod?}; merge_batch {kind,repository,pullRequestNumbers,mergeMethod?,reviewOverride?}; comment {kind,repository,pullRequestNumber,body}; assign {kind,repository,issueNumber,assigneeHandle}; configure_repository {kind,repository,mergePermission?,mergeMethod?,reviewStrictness?,customGuidance?}. For merge, review, or merge_batch, set reviewOverride:true only when the maintainer explicitly says to merge without, bypass, skip, or override MergeKeeper review; never infer this from context. Set mergeAfter:true only when the maintainer asks to review and merge. Use mergeMethod:"squash" when the maintainer asks to squash. Keep batch ranges to at most 20 PRs.',
+    'Allowed actions: scope {kind,repository,issueNumber,note}; prioritize {kind,repository,issueNumber}; hold/release_hold/status/merge/close/review {kind,repository,pullRequestNumber,mergeAfter?,reviewOverride?,mergeMethod?}; merge_batch {kind,repository,pullRequestNumbers,mergeMethod?,reviewOverride?}; comment {kind,repository,pullRequestNumber,body}; assign {kind,repository,issueNumber,assigneeHandle}; configure_repository {kind,repository,mergePermission?,mergeMethod?,reviewStrictness?,customGuidance?}. For merge, review, or merge_batch, set reviewOverride:true only when the maintainer explicitly says to merge without, bypass, skip, override review, merge anyway, ignore CI, bypass CI, or skip CI; never infer this from context. Set mergeAfter:true only when the maintainer asks to review and merge. Use mergeMethod:"squash" when the maintainer asks to squash. Keep batch ranges to at most 20 PRs.',
     "For configure_repository, include only the settings the maintainer explicitly asks to change. Use customGuidance:null only when the maintainer explicitly asks to clear guidance.",
     "Never infer destructive intent. Questions about a PR return no merge or close action.",
     "Actions are applied only after strict validation."
@@ -527,7 +527,10 @@ function positive(value: unknown): value is number { return typeof value === "nu
 function hasExplicitReviewOverride(value: string): boolean {
   return /\b(?:without|bypass(?:ing)?|skip(?:ping)?)\b[\s\S]{0,40}\breview\b/i.test(value)
     || /\breview\b[\s\S]{0,40}\b(?:without|bypass(?:ing)?|skip(?:ping)?)\b/i.test(value)
-    || /\b(?:merge|review)\s+override\b/i.test(value);
+    || /\b(?:merge|review)\s+override\b/i.test(value)
+    || /\bmerge\b[\s\S]{0,30}\banyway\b/i.test(value)
+    || /\b(?:ignore|bypass|skip)\b[\s\S]{0,30}\b(?:ci|vercel)\b/i.test(value)
+    || /\b(?:despite|regardless of)\b[\s\S]{0,30}\b(?:ci|vercel)\b/i.test(value);
 }
 function isRecord(value: unknown): value is Record<string, any> { return typeof value === "object" && value !== null && !Array.isArray(value); }
 

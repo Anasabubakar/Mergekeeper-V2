@@ -11,6 +11,7 @@ export type GitHubCiState = "passing" | "pending" | "failing" | "missing";
 export interface GitHubCiStatus {
   state: GitHubCiState;
   checkCount: number;
+  ignoredFailures?: string[];
 }
 
 export async function getGitHubCiStatus({
@@ -90,6 +91,7 @@ function evaluateCiStatus(
 
   let hasPendingCheck = false;
   let hasFailingCheck = false;
+  const ignoredFailures: string[] = [];
 
   for (const rawCheckRun of rawCheckRuns) {
     if (!isRecord(rawCheckRun) || typeof rawCheckRun.status !== "string") {
@@ -107,13 +109,26 @@ function evaluateCiStatus(
     }
 
     if (!PASSING_CHECK_CONCLUSIONS.has(rawCheckRun.conclusion)) {
-      hasFailingCheck = true;
+      if (isVercelAuthorizationFailure(rawCheckRun)) {
+        ignoredFailures.push("Vercel authorization");
+      } else {
+        hasFailingCheck = true;
+      }
     }
   }
 
   if (totalStatuses > 0) {
     if (combinedState === "failure" || combinedState === "error") {
-      hasFailingCheck = true;
+      if (rawStatuses.some((status) => !isRecord(status) || typeof status.state !== "string")) {
+        throw new GitHubApiError("GitHub combined status response was malformed", 200, null);
+      }
+      const statuses = rawStatuses as Array<Record<string, unknown>>;
+      const failingStatuses = statuses.filter((status) => status.state === "failure" || status.state === "error");
+      const nonIgnoredFailures = failingStatuses.filter((status) => !isVercelAuthorizationFailure(status));
+      for (const status of failingStatuses) {
+        if (isVercelAuthorizationFailure(status)) ignoredFailures.push("Vercel authorization");
+      }
+      if (nonIgnoredFailures.length > 0) hasFailingCheck = true;
     } else if (combinedState === "pending") {
       hasPendingCheck = true;
     } else if (combinedState !== "success") {
@@ -122,14 +137,28 @@ function evaluateCiStatus(
   }
 
   if (hasFailingCheck) {
-    return { state: "failing", checkCount };
+    return { state: "failing", checkCount, ...ignoredFailuresField(ignoredFailures) };
   }
 
   if (hasPendingCheck) {
-    return { state: "pending", checkCount };
+    return { state: "pending", checkCount, ...ignoredFailuresField(ignoredFailures) };
   }
 
-  return { state: "passing", checkCount };
+  return { state: "passing", checkCount, ...ignoredFailuresField(ignoredFailures) };
+}
+
+function ignoredFailuresField(ignoredFailures: string[]): { ignoredFailures?: string[] } {
+  return ignoredFailures.length === 0 ? {} : { ignoredFailures: [...new Set(ignoredFailures)] };
+}
+
+function isVercelAuthorizationFailure(value: Record<string, unknown>): boolean {
+  const context = typeof value.context === "string" ? value.context : typeof value.name === "string" ? value.name : "";
+  const description = typeof value.description === "string" ? value.description : "";
+  const targetUrl = typeof value.target_url === "string" ? value.target_url : typeof value.details_url === "string" ? value.details_url : "";
+  return /vercel/i.test(context) && (
+    /authorization required/i.test(description) ||
+    /authorize/i.test(targetUrl) && /vercel\.com/i.test(targetUrl)
+  );
 }
 
 async function fetchGitHubJson({

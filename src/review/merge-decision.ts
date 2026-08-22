@@ -75,6 +75,7 @@ export async function evaluateMergeDecision({
   }
 
   let ciState: GitHubCiState;
+  let ignoredCiFailures: string[] = [];
 
   try {
     const ci = await getGitHubCiStatus({
@@ -85,6 +86,7 @@ export async function evaluateMergeDecision({
       fetcher: githubFetcher
     });
     ciState = ci.state;
+    ignoredCiFailures = ci.ignoredFailures ?? [];
   } catch (error) {
     console.error(
       JSON.stringify({
@@ -210,7 +212,8 @@ export async function evaluateMergeDecision({
         repository: repository.full_name,
         pullRequestNumber: pullRequest.pr_number,
         issueNumber: pullRequest.linked_issue_number,
-        reviewSummary
+        reviewSummary,
+        ciNote: ignoredCiFailures.length === 0 ? undefined : "Vercel authorization ignored"
       }),
       fetcher: telegramFetcher
     });

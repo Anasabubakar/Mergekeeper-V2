@@ -224,9 +224,17 @@ async function handleMerge({
   if (!reviewOverride && event !== null && event.last_reviewed_head_sha !== state.headSha) {
     return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} changed after its last review.`);
   }
-  const ci = await getGitHubCiStatus({ owner: repository.owner, repository: repository.name, ref: state.headSha, token: installationToken, fetcher });
-  if (ci.state !== "passing") {
-    return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} CI is ${ci.state}.`);
+  let ciState: "passing" | "failing" | "pending" | "missing" | "unknown" = "unknown";
+  let ciNote: string | undefined;
+  try {
+    const ci = await getGitHubCiStatus({ owner: repository.owner, repository: repository.name, ref: state.headSha, token: installationToken, fetcher });
+    ciState = ci.state;
+    ciNote = ci.ignoredFailures?.length === 0 ? undefined : "Vercel authorization ignored";
+  } catch (error) {
+    if (!reviewOverride) throw error;
+  }
+  if (!reviewOverride && ciState !== "passing") {
+    return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} CI is ${ciState}.`);
   }
   if (state.mergeable === false) {
     return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} is not mergeable.`);
@@ -247,7 +255,11 @@ async function handleMerge({
       reviewSummary: reviewOverride
         ? "Maintainer explicitly authorized merge without a MergeKeeper review."
         : event?.review_summary ?? "Maintainer requested merge after review.",
-      scopeStatus: event?.scope_check_result === "in_scope" ? "in_scope" : "needs_call"
+      scopeStatus: event?.scope_check_result === "in_scope" ? "in_scope" : "needs_call",
+      ciNote: reviewOverride
+        ? ciState === "unknown" ? "bypassed by maintainer"
+          : `bypassed by maintainer${ciState === "failing" ? " (reported failing)" : ""}`
+        : ciNote
     }),
     fetcher: telegramFetcher
   });
