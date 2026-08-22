@@ -111,7 +111,8 @@ export async function reviewPullRequestOnDemand({
   const installationToken = await createGitHubInstallationToken({ appId: env.GITHUB_APP_ID, installationId: repository.installationId, privateKey: env.GITHUB_APP_PRIVATE_KEY, fetcher: githubFetcher });
   const pullRequest = await getGitHubPullRequestReviewContext({ owner: repository.owner, repository: repository.name, pullRequestNumber, token: installationToken.token, fetcher: githubFetcher });
   await handlePullRequestEvent({
-    action: "synchronize",
+    // Manual reviews must be fresh even when the current head was reviewed before.
+    action: "edited",
     installation: { id: repository.installationId },
     repository: { id: repository.repositoryId, name: repository.name, full_name: repository.fullName, owner: { login: repository.owner } },
     pull_request: { id: pullRequest.id, number: pullRequest.number, title: pullRequest.title, body: pullRequest.body, user: { login: pullRequest.userLogin, id: pullRequest.userId }, head: { sha: pullRequest.headSha }, base: { ref: pullRequest.baseRef } }
