@@ -16,6 +16,7 @@ import {
 import { loadAiProviderConfig, type AiProviderConfig } from "../db/ai-provider.ts";
 import { sendTelegramMessage, sendTelegramTypingAction } from "./bot-api.ts";
 import { executePullRequestAction } from "./pull-request-action.ts";
+import { reviewPullRequestOnDemand } from "../github/webhook.ts";
 import { extractProviderText } from "../ai/provider-response.ts";
 
 const MAX_RESPONSE_BYTES = 512 * 1024;
@@ -48,6 +49,7 @@ type ConversationAction =
   | { kind: "prioritize"; repository: string; issueNumber: number }
   | { kind: "hold" | "release_hold"; repository: string; pullRequestNumber: number }
   | { kind: "status"; repository: string; pullRequestNumber: number }
+  | { kind: "review"; repository: string; pullRequestNumber: number; mergeAfter?: boolean; reviewOverride?: boolean; mergeMethod?: "squash" | "merge" }
   | { kind: "merge_batch"; repository: string; pullRequestNumbers: number[]; reviewOverride?: boolean; mergeMethod?: "squash" | "merge" }
   | { kind: "assign"; repository: string; issueNumber: number; assigneeHandle: string }
   | {
@@ -71,10 +73,13 @@ export async function handleConversationalTelegramMessage({
   maintainerId,
   encryptionKey,
   text,
+  contextText,
+  aiFetcher,
   chatId,
   token,
   githubAppId,
   githubPrivateKey,
+  githubWebhookSecret,
   githubFetcher,
   fetcher
 }: {
@@ -82,10 +87,13 @@ export async function handleConversationalTelegramMessage({
   maintainerId: number;
   encryptionKey?: string;
   text: string;
+  contextText?: string | null;
+  aiFetcher?: typeof fetch;
   chatId: number;
   token: string;
   githubAppId: string;
   githubPrivateKey: string;
+  githubWebhookSecret: string;
   githubFetcher?: typeof fetch;
   fetcher?: typeof fetch;
 }): Promise<"conversation_replied" | "conversation_provider_missing" | "conversation_failed"> {
@@ -110,14 +118,17 @@ export async function handleConversationalTelegramMessage({
     return "conversation_provider_missing";
   }
 
-  await addTelegramConversationMessage(database, maintainerId, "user", text);
+  const conversationText = contextText === undefined || contextText === null || contextText.trim().length === 0
+    ? text
+    : `${text}\n\n[Telegram message being replied to]\n${contextText}`;
+  await addTelegramConversationMessage(database, maintainerId, "user", conversationText);
   await sendTypingBestEffort({ token, chatId, fetcher });
   const typingHeartbeat = setInterval(() => {
     void sendTypingBestEffort({ token, chatId, fetcher });
   }, TYPING_HEARTBEAT_MS);
 
   try {
-    const result = await runConversationAgent(database, maintainerId, provider, fetcher, hasExplicitReviewOverride(text));
+    const result = await runConversationAgent(database, maintainerId, provider, aiFetcher ?? fetcher, hasExplicitReviewOverride(text), contextText);
     const actionSummary = await applyActions({
       database,
       maintainerId,
@@ -126,6 +137,9 @@ export async function handleConversationalTelegramMessage({
       telegramToken: token,
       githubAppId,
       githubPrivateKey,
+      githubWebhookSecret,
+      encryptionKey,
+      aiFetcher,
       githubFetcher,
       telegramFetcher: fetcher
     });
@@ -162,7 +176,8 @@ async function runConversationAgent(
   maintainerId: number,
   provider: AiProviderConfig,
   fetcher?: typeof fetch,
-  allowReviewOverride = false
+  allowReviewOverride = false,
+  contextText?: string | null
 ): Promise<ConversationResult> {
   const httpFetcher = fetcher ?? fetch;
   const [repositories, conversation, pullRequests] = await Promise.all([
@@ -192,7 +207,8 @@ async function runConversationAgent(
       assignment: pullRequest.assignment_status
     })),
     memories: memories.map((memory) => ({ repository: repositoryNames.get(memory.repo_id) ?? null, kind: memory.memory_kind, content: memory.content })),
-    conversation: conversation.map((message) => ({ role: message.role, content: message.content }))
+    conversation: conversation.map((message) => ({ role: message.role, content: message.content })),
+    replyContext: contextText ?? null
   };
   if (JSON.stringify(payload).length > 120_000) {
     throw new Error("AI conversation input exceeded the size limit");
@@ -201,10 +217,12 @@ async function runConversationAgent(
     "You are MergeKeeper, a calm co-maintainer communicating with the maintainer in Telegram.",
     "Answer naturally and concisely using only the supplied repository state, conversation, and memory.",
     "You may propose validated actions, but never invent a repository, issue, PR, assignee, or setting.",
-    "If required context is ambiguous, ask a clarifying question and return no actions.",
+    "If the maintainer replies to a Telegram PR notification, use replyContext to resolve that repository and PR instead of asking for identifiers again.",
+    "For requests such as all Dependabot PRs in a repository, match recentPullRequests by repository and opener and use those PR numbers, up to 20.",
+    "If required context is still ambiguous, ask a clarifying question and return no actions.",
     "Merge, close, and comment actions are allowed only when the maintainer clearly requests them and supplies an unambiguous repository and PR.",
     'Reply naturally in plain text for ordinary conversation. When an explicit action is requested, you may instead return raw JSON without Markdown fences: {"reply":string,"actions":array}.',
-    'Allowed actions: scope {kind,repository,issueNumber,note}; prioritize {kind,repository,issueNumber}; hold/release_hold/status/merge/close {kind,repository,pullRequestNumber}; merge_batch {kind,repository,pullRequestNumbers,mergeMethod?,reviewOverride?}; comment {kind,repository,pullRequestNumber,body}; assign {kind,repository,issueNumber,assigneeHandle}; configure_repository {kind,repository,mergePermission?,mergeMethod?,reviewStrictness?,customGuidance?}. For merge or merge_batch, set reviewOverride:true only when the maintainer explicitly says to merge without, bypass, skip, or override MergeKeeper review; never infer this from context. Use mergeMethod:"squash" when the maintainer asks to squash. Keep batch ranges to at most 20 PRs.',
+    'Allowed actions: scope {kind,repository,issueNumber,note}; prioritize {kind,repository,issueNumber}; hold/release_hold/status/merge/close/review {kind,repository,pullRequestNumber,mergeAfter?,reviewOverride?,mergeMethod?}; merge_batch {kind,repository,pullRequestNumbers,mergeMethod?,reviewOverride?}; comment {kind,repository,pullRequestNumber,body}; assign {kind,repository,issueNumber,assigneeHandle}; configure_repository {kind,repository,mergePermission?,mergeMethod?,reviewStrictness?,customGuidance?}. For merge, review, or merge_batch, set reviewOverride:true only when the maintainer explicitly says to merge without, bypass, skip, or override MergeKeeper review; never infer this from context. Set mergeAfter:true only when the maintainer asks to review and merge. Use mergeMethod:"squash" when the maintainer asks to squash. Keep batch ranges to at most 20 PRs.',
     "For configure_repository, include only the settings the maintainer explicitly asks to change. Use customGuidance:null only when the maintainer explicitly asks to clear guidance.",
     "Never infer destructive intent. Questions about a PR return no merge or close action.",
     "Actions are applied only after strict validation."
@@ -253,6 +271,9 @@ async function applyActions({
   telegramToken,
   githubAppId,
   githubPrivateKey,
+  githubWebhookSecret,
+  encryptionKey,
+  aiFetcher,
   githubFetcher,
   telegramFetcher
 }: {
@@ -263,6 +284,9 @@ async function applyActions({
   telegramToken: string;
   githubAppId: string;
   githubPrivateKey: string;
+  githubWebhookSecret: string;
+  encryptionKey: string;
+  aiFetcher?: typeof fetch;
   githubFetcher?: typeof fetch;
   telegramFetcher?: typeof fetch;
 }): Promise<string[]> {
@@ -293,6 +317,51 @@ async function applyActions({
       const hold = (await findPullRequestControl(database, maintainerId, repository.id, action.pullRequestNumber))?.hold === 1;
       const issueControl = event?.linked_issue_number === null || event?.linked_issue_number === undefined ? null : await findIssueControl(database, maintainerId, repository.id, event.linked_issue_number);
       summaries.push(event === null ? `No review state is recorded for ${repository.full_name} PR #${action.pullRequestNumber}.` : `${repository.full_name} PR #${action.pullRequestNumber}: state ${event.status}, CI ${event.ci_status ?? "unknown"}, hold ${hold ? "on" : "off"}, priority ${issueControl?.priority === 1 ? "high" : "normal"}.`);
+    } else if (action.kind === "review") {
+      await reviewPullRequestOnDemand({
+        env: {
+          DB: database,
+          GITHUB_APP_ID: githubAppId as Env["GITHUB_APP_ID"],
+          GITHUB_APP_PRIVATE_KEY: githubPrivateKey,
+          GITHUB_WEBHOOK_SECRET: githubWebhookSecret,
+          AI_CONFIG_ENCRYPTION_KEY: encryptionKey,
+          TELEGRAM_BOT_TOKEN: telegramToken
+        },
+        repository: {
+          owner: repository.owner,
+          name: repository.name,
+          fullName: repository.full_name,
+          repositoryId: repository.github_repository_id,
+          installationId: repository.github_installation_id
+        },
+        pullRequestNumber: action.pullRequestNumber,
+        delivery: `telegram-review:${repository.id}:${action.pullRequestNumber}:${Date.now()}`,
+        githubFetcher,
+        aiFetcher: aiFetcher ?? fetch,
+        telegramFetcher
+      });
+      const reviewEvent = await findPullRequestEventByNumber(database, maintainerId, repository.id, action.pullRequestNumber);
+      summaries.push(`Review completed - ${repository.full_name} PR #${action.pullRequestNumber}: ${reviewEvent?.review_summary ?? "check the PR thread for the result."}`);
+      if (action.mergeAfter === true) {
+        const mergeResult = await executePullRequestAction({
+          command: {
+            kind: "merge",
+            repository: repository.full_name,
+            pullRequestNumber: action.pullRequestNumber,
+            ...(action.reviewOverride === true ? { reviewOverride: true } : {}),
+            ...(action.mergeMethod === undefined ? {} : { mergeMethod: action.mergeMethod })
+          },
+          database,
+          maintainerId,
+          chatId,
+          token: telegramToken,
+          githubAppId,
+          githubPrivateKey,
+          fetcher: githubFetcher,
+          telegramFetcher
+        });
+        summaries.push(mergeResult.message);
+      }
     } else if (action.kind === "configure_repository") {
       const config = {
         mergePermission: action.mergePermission ?? repository.merge_permission === 1,
@@ -392,6 +461,14 @@ function validateAction(value: unknown, allowReviewOverride = false): Conversati
   if (value.kind === "scope" && positive(value.issueNumber) && typeof value.note === "string" && value.note.length > 0 && value.note.length <= 3000) return { kind: "scope", repository: value.repository, issueNumber: value.issueNumber, note: value.note.trim() };
   if (value.kind === "prioritize" && positive(value.issueNumber)) return { kind: "prioritize", repository: value.repository, issueNumber: value.issueNumber };
   if ((value.kind === "hold" || value.kind === "release_hold" || value.kind === "status") && positive(value.pullRequestNumber)) return { kind: value.kind, repository: value.repository, pullRequestNumber: value.pullRequestNumber };
+  if (value.kind === "review" && positive(value.pullRequestNumber)) return {
+    kind: "review",
+    repository: value.repository,
+    pullRequestNumber: value.pullRequestNumber,
+    ...(value.mergeAfter === true ? { mergeAfter: true } : {}),
+    ...(allowReviewOverride ? { reviewOverride: true } : {}),
+    ...(value.mergeMethod === "squash" || value.mergeMethod === "merge" ? { mergeMethod: value.mergeMethod } : {})
+  };
   if (value.kind === "merge_batch" || (value.kind === "merge" && Array.isArray(value.pullRequestNumbers))) {
     const pullRequestNumbers = Array.isArray(value.pullRequestNumbers) ? value.pullRequestNumbers : [];
     const mergeMethod = value.mergeMethod === undefined ? undefined : value.mergeMethod;

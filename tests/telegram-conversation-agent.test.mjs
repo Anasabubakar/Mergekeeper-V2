@@ -451,6 +451,46 @@ test("limits conversational state sent to the provider", async () => {
   assert.equal(providerBody.model, provider.model);
 });
 
+test("passes a replied-to Telegram PR notification into the agent context", async () => {
+  let providerBody;
+  const database = createDatabase({
+    firstResults: [providerRow(), null],
+    allResults: [
+      result({ results: [repositoryRow()] }),
+      result({ results: [] }),
+      result({ results: [] }),
+      result({ results: [] })
+    ]
+  });
+
+  const handled = await handleConversationalTelegramMessage({
+    database,
+    maintainerId: 1,
+    encryptionKey,
+    text: "Review and merge the PR.",
+    contextText: "New PR - example-org/example-repo\nPR: #73\nIssue: #42 - Fix it\nOpened by: octocat",
+    chatId: 6276900263,
+    token: "123:test",
+    githubAppId: "4355710",
+    githubPrivateKey: "private-key",
+    githubWebhookSecret: "webhook-secret",
+    aiFetcher: async (input, init) => {
+      const request = new Request(input, init);
+      providerBody = await request.json();
+      return Response.json({ choices: [{ message: { content: "I will review it." } }] });
+    },
+    fetcher: async (input, init) => {
+      const request = new Request(input, init);
+      return telegramResponse(request);
+    }
+  });
+
+  assert.equal(handled, "conversation_replied");
+  const providerPayload = JSON.stringify(providerBody);
+  assert.equal(providerPayload.includes("replyContext"), true);
+  assert.equal(providerPayload.includes("PR: #73"), true);
+});
+
 function providerRow() {
   return {
     ai_base_url: provider.baseUrl,

@@ -503,10 +503,13 @@ export async function handleTelegramWebhook(
         maintainerId: maintainer.id,
         encryptionKey: env.AI_CONFIG_ENCRYPTION_KEY,
         text: metadata.text,
+        contextText: metadata.replyToText,
+        aiFetcher: dependencies.aiFetcher,
         chatId: metadata.chatId,
         token: env.TELEGRAM_BOT_TOKEN,
         githubAppId: env.GITHUB_APP_ID,
         githubPrivateKey: env.GITHUB_APP_PRIVATE_KEY,
+        githubWebhookSecret: env.GITHUB_WEBHOOK_SECRET,
         githubFetcher: dependencies.githubFetcher,
         fetcher: dependencies.telegramFetcher
       });
@@ -1057,6 +1060,7 @@ function getUpdateMetadata(update: Record<string, unknown>): {
   messageType: string | null;
   senderId: number | null;
   text: string | null;
+  replyToText: string | null;
   entities: unknown;
   groupTitle: string | null;
   groupUsername: string | null;
@@ -1076,6 +1080,7 @@ function getUpdateMetadata(update: Record<string, unknown>): {
         : membershipFrom;
   const chat = isRecord(message?.chat) ? message.chat : membershipChat ?? null;
   const newChatMember = isRecord(membership?.new_chat_member) ? membership.new_chat_member : null;
+  const repliedMessage = isRecord(message?.reply_to_message) ? message.reply_to_message : null;
 
   return {
     callbackData: typeof callbackQuery?.data === "string" ? callbackQuery.data : null,
@@ -1095,6 +1100,7 @@ function getUpdateMetadata(update: Record<string, unknown>): {
           : "message",
     senderId: typeof from?.id === "number" && Number.isSafeInteger(from.id) ? from.id : null,
     text: typeof message?.text === "string" ? message.text : null,
+    replyToText: typeof repliedMessage?.text === "string" ? repliedMessage.text : null,
     entities: Array.isArray(message?.entities) ? message.entities : null,
     groupTitle: typeof chat?.title === "string" ? chat.title : null,
     groupUsername: typeof chat?.username === "string" ? chat.username : null,
