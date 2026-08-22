@@ -211,6 +211,7 @@ test("persists and alerts the installation owner when a new PR links multiple is
     ].join("\n")
   });
 
+
   const prInsert = database.statements.find((statement) =>
     statement.sql.includes("INSERT INTO pr_events")
   );
@@ -308,7 +309,8 @@ test("persists and alerts when a new PR has no linked issue", async () => {
     text: [
       "⚠️ Missing issue — example-org/example-repo #73",
       "Opened by: octocat",
-      "No linked issue found. Link an issue before review."
+      "No linked issue found. The PR remains open and no review or merge action was taken.",
+      "What should I do? Link an issue on GitHub, or reply with a hold, comment, or explicit merge-override instruction."
     ].join("\n")
   });
   const prInsert = database.statements.find((statement) =>
@@ -346,7 +348,8 @@ test("validates one linked issue, persists assignment state, and sends the new-P
     reviewedPullRequestEvent()
   ]);
   const kv = createKv();
-  let telegramRequest;
+  const githubRequests = [];
+  const telegramRequests = [];
   let background;
 
   const response = await handleGitHubWebhook(
@@ -363,6 +366,7 @@ test("validates one linked issue, persists assignment state, and sends the new-P
     {
       githubFetcher: async (input, init) => {
         const request = new Request(input, init);
+        githubRequests.push(request);
 
         if (request.url.endsWith("/access_tokens")) {
           return Response.json(
@@ -393,6 +397,10 @@ test("validates one linked issue, persists assignment state, and sends the new-P
           return Response.json({ state: "pending", total_count: 0, statuses: [] });
         }
 
+        if (request.url.includes("/comments")) {
+          return Response.json({ id: 991, html_url: "https://github.com/example-org/example-repo/pull/73#issuecomment-991" });
+        }
+
         return new Response("diff --git a/src/state.ts b/src/state.ts\n+await saveReview();");
       },
       aiFetcher: async () =>
@@ -411,7 +419,7 @@ test("validates one linked issue, persists assignment state, and sends the new-P
           ]
         }),
       telegramFetcher: async (input, init) => {
-        telegramRequest = new Request(input, init);
+        telegramRequests.push(new Request(input, init));
         return Response.json({ ok: true, result: { message_id: 82 } });
       },
       waitUntil: (promise) => {
@@ -422,14 +430,19 @@ test("validates one linked issue, persists assignment state, and sends the new-P
 
   assert.equal(response.status, 202);
   await background;
-  assert.deepEqual(await telegramRequest.json(), {
+  assert.deepEqual(await telegramRequests[0].json(), {
     chat_id: 812345678,
     text: [
       " New PR — example-org/example-repo",
       "Issue: #42 — Keep review state across webhook deliveries",
+      "PR: #73",
       "Opened by: octocat"
     ].join("\n")
   });
+  assert.match((await telegramRequests.at(-1).json()).text, /Review complete/);
+  const reviewCommentRequest = githubRequests.find((request) => request.url.endsWith("/issues/73/comments"));
+  assert.notEqual(reviewCommentRequest, undefined);
+  assert.match((await reviewCommentRequest.json()).body, /MergeKeeper review/);
 
   const prInsert = database.statements
     .filter((statement) => statement.sql.includes("INSERT INTO pr_events"))

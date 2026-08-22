@@ -5,6 +5,7 @@ import {
   formatTelegramNewPr,
   formatTelegramOutOfScope,
   formatTelegramPreMergeStatus,
+  formatTelegramReviewOutcome,
   formatGitHubMergeComment
 } from "../src/messages/templates.ts";
 
@@ -17,7 +18,7 @@ test("formats the fixed new PR notification", () => {
       issueTitle: "Keep review state across webhook deliveries",
       contributor: "octocat"
     }),
-    " New PR — example-org/example-repo\nPR: #73\nIssue: #42 — Keep review state across webhook deliveries\nOpened by: octocat"
+    " New PR — example-org/example-repo\nIssue: #42 — Keep review state across webhook deliveries\nPR: #73\nOpened by: octocat"
   );
 });
 
@@ -31,6 +32,18 @@ test("formats the fixed pre-merge digest and keeps review text on one line", () 
     }),
     " Status — example-org/example-repo #73\nIssue: #42\nScope: ✅ in scope\nCI: ✅ passing\nReview: Matches the issue. No blockers found."
   );
+});
+
+test("formats an explicit review outcome", () => {
+  assert.match(formatTelegramReviewOutcome({
+    repository: "example-org/example-repo",
+    pullRequestNumber: 73,
+    issueNumber: 42,
+    scopeStatus: "in_scope",
+    reviewSummary: "The change matches the issue.",
+    ciStatus: "pending",
+    action: "Waiting for CI before merge."
+  }), /Review complete/);
 });
 
 test("formats the fixed out-of-scope escalation", () => {

@@ -19,14 +19,15 @@ import { loadAiProviderConfig } from "../db/ai-provider.ts";
 import { determineAssignmentStatus } from "../review/assignment-status.ts";
 import {
   formatTelegramNewPr,
-  formatTelegramOutOfScope
+  formatTelegramOutOfScope,
+  formatTelegramReviewOutcome
 } from "../messages/templates.ts";
 import {
   AiProviderError,
   reviewPullRequest,
   type PullRequestReviewResult
 } from "../review/llm-review.ts";
-import { evaluateMergeDecision } from "../review/merge-decision.ts";
+import { evaluateMergeDecision, type MergeDecisionOutcome } from "../review/merge-decision.ts";
 import { sendTelegramMessage } from "../telegram/bot-api.ts";
 import { createGitHubInstallationToken } from "./app-auth.ts";
 import { getGitHubIssue } from "./issue-client.ts";
@@ -867,7 +868,7 @@ async function handlePullRequestEvent(
       });
 
       if (reviewedEvent.status === "awaiting_ci") {
-        await evaluateMergeDecision({
+        const decision = await evaluateMergeDecision({
           database: env.DB,
           maintainerId: installationOwner.maintainerId,
           repository: repositoryRow,
@@ -878,6 +879,31 @@ async function handlePullRequestEvent(
           telegramToken: env.TELEGRAM_BOT_TOKEN,
           githubFetcher,
           telegramFetcher
+        });
+        if (decision !== "merged") {
+          await sendTelegramReviewOutcome({
+            token: env.TELEGRAM_BOT_TOKEN,
+            chatId: installationOwner.telegramUserId,
+            repository: fullName,
+            pullRequestNumber,
+            issueNumber: issue.number,
+            reviewSummary: reviewedEvent.review_summary ?? review.summary,
+            ciStatus: decision === "ci_failing" ? "failing" : decision === "ci_pending" ? "pending" : decision === "ci_missing" ? "missing" : reviewedEvent.ci_status,
+            action: formatReviewDecisionAction(decision),
+            fetcher: telegramFetcher
+          });
+        }
+      } else if (reviewedEvent.status === "needs_changes") {
+        await sendTelegramReviewOutcome({
+          token: env.TELEGRAM_BOT_TOKEN,
+          chatId: installationOwner.telegramUserId,
+          repository: fullName,
+          pullRequestNumber,
+          issueNumber: issue.number,
+          reviewSummary: reviewedEvent.review_summary ?? review.summary,
+          ciStatus: "not_checked",
+          action: "Changes were requested on the PR.",
+          fetcher: telegramFetcher
         });
       }
     } catch (error) {
@@ -923,6 +949,18 @@ async function handlePullRequestEvent(
           "\n" + (providerError === null ? "Automated review failed." : providerError.message) + " No approval or merge action was taken.",
         fetcher: telegramFetcher
       });
+      try {
+        await createGitHubIssueComment({
+          owner,
+          repository: name,
+          issueNumber: pullRequestNumber,
+          token: installationToken.token,
+          body: "**MergeKeeper review unavailable**\n\n" + (providerError === null ? "Automated review failed before a verdict was produced." : providerError.message) + "\n\nNo approval or merge action was taken.",
+          fetcher: githubFetcher
+        });
+      } catch (commentError) {
+        logReviewActionFailure(fullName, pullRequestNumber, "review_failure_comment", commentError);
+      }
     }
 
     await completeDelivery(env.KV, deliveryKey);
@@ -1055,11 +1093,94 @@ async function applyReviewResult({
     return event;
   }
 
-  return upsertPullRequestEvent(database, maintainerId, repositoryId, {
+  const event = await upsertPullRequestEvent(database, maintainerId, repositoryId, {
     ...commonState,
     status: "awaiting_ci",
     scopeCheckResult: "in_scope"
   });
+
+  try {
+    await createGitHubIssueComment({
+      owner,
+      repository: repositoryName,
+      issueNumber: pullRequestNumber,
+      token: installationToken,
+      body: formatCleanReviewComment({
+        issueNumber,
+        reviewSummary: review.summary
+      }),
+      fetcher: githubFetcher
+    });
+  } catch (error) {
+    logReviewActionFailure(repository, pullRequestNumber, "clean_review_comment", error);
+  }
+
+  return event;
+}
+
+function formatCleanReviewComment({ issueNumber, reviewSummary }: { issueNumber: number; reviewSummary: string }): string {
+  return [
+    "**MergeKeeper review**",
+    "",
+    "Scope: **in scope** for linked issue `#" + issueNumber + "`.",
+    "Verdict: **clean**",
+    "",
+    reviewSummary,
+    "",
+    "CI and merge eligibility are checked separately."
+  ].join("\n");
+}
+
+async function sendTelegramReviewOutcome({
+  token,
+  chatId,
+  repository,
+  pullRequestNumber,
+  issueNumber,
+  reviewSummary,
+  ciStatus,
+  action,
+  fetcher
+}: {
+  token: string;
+  chatId: number;
+  repository: string;
+  pullRequestNumber: number;
+  issueNumber: number;
+  reviewSummary: string;
+  ciStatus: string | null;
+  action: string;
+  fetcher?: typeof fetch;
+}): Promise<void> {
+  await sendTelegramMessage({
+    token,
+    chatId,
+    text: formatTelegramReviewOutcome({
+      repository,
+      pullRequestNumber,
+      issueNumber,
+      scopeStatus: "in_scope",
+      reviewSummary,
+      ciStatus: ciStatus === "failing" || ciStatus === "pending" || ciStatus === "missing" || ciStatus === "passing" ? ciStatus : "not_checked",
+      action
+    }),
+    fetcher
+  });
+}
+
+function formatReviewDecisionAction(decision: MergeDecisionOutcome): string {
+  switch (decision) {
+    case "ci_failing": return "Waiting for CI to pass before merge.";
+    case "ci_pending": return "Waiting for CI to finish before merge.";
+    case "ci_missing": return "No CI result was reported; maintainer action is required.";
+    case "approved": return "Approved; automatic merging is disabled for this repository.";
+    case "held": return "Held by maintainer; no merge action was taken.";
+    case "head_changed": return "The PR changed during review; it needs another review.";
+    case "draft": return "Draft PR; no merge action was taken.";
+    case "not_open": return "The PR is no longer open.";
+    case "decision_already_claimed": return "Another decision is already processing this PR.";
+    default: return "No merge action was taken; maintainer attention is required.";
+  }
 }
 
 function formatNeedsChangesReview(review: PullRequestReviewResult): string {

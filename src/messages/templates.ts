@@ -7,8 +7,8 @@ export function formatTelegramNewPr(input: {
 }): string {
   return [
     " New PR — " + singleLine(input.repository),
-    "PR: #" + input.pullRequestNumber,
     "Issue: #" + input.issueNumber + " — " + singleLine(input.issueTitle),
+    "PR: #" + input.pullRequestNumber,
     "Opened by: " + singleLine(input.contributor)
   ].join("\n");
 }
@@ -19,6 +19,7 @@ export function formatTelegramPreMergeStatus(input: {
   issueNumber: number | null;
   reviewSummary: string;
   scopeStatus?: "in_scope" | "needs_call";
+  ciNote?: string;
 }): string {
   return [
     " Status — " + singleLine(input.repository) + " #" + input.pullRequestNumber,
@@ -26,8 +27,36 @@ export function formatTelegramPreMergeStatus(input: {
     input.scopeStatus === "needs_call"
       ? "Scope: \u26a0\ufe0f needs your call"
       : "Scope: \u2705 in scope",
-    "CI: \u2705 passing",
+    "CI: \u2705 passing" + (input.ciNote === undefined ? "" : " (" + singleLine(input.ciNote) + ")"),
     "Review: " + singleLine(input.reviewSummary)
+  ].join("\n");
+}
+
+export function formatTelegramReviewOutcome(input: {
+  repository: string;
+  pullRequestNumber: number;
+  issueNumber: number;
+  scopeStatus: "in_scope" | "needs_call";
+  reviewSummary: string;
+  ciStatus: "passing" | "failing" | "pending" | "missing" | "not_checked";
+  action: string;
+}): string {
+  const ci = input.ciStatus === "passing"
+    ? "\u2705 passing"
+    : input.ciStatus === "failing"
+      ? "\u274c failing"
+      : input.ciStatus === "pending"
+        ? "\u23f3 pending"
+        : input.ciStatus === "missing"
+          ? "\u26a0\ufe0f missing"
+          : "not checked";
+  return [
+    " Review complete \u2014 " + singleLine(input.repository) + " #" + input.pullRequestNumber,
+    "Issue: #" + input.issueNumber,
+    input.scopeStatus === "in_scope" ? "Scope: \u2705 in scope" : "Scope: \u26a0\ufe0f needs your call",
+    "CI: " + ci,
+    "Review: " + singleLine(input.reviewSummary),
+    "Action: " + singleLine(input.action)
   ].join("\n");
 }
 
