@@ -390,8 +390,7 @@ async function applyActions({
       });
       summaries.push(summary);
     } else if (action.kind === "merge_batch") {
-      const results = [];
-      for (const pullRequestNumber of action.pullRequestNumbers) {
+      const batchResults = await Promise.allSettled(action.pullRequestNumbers.map(async (pullRequestNumber) => {
         if (action.reviewOverride !== true) {
           await reviewPullRequestOnDemand({
             env: {
@@ -434,8 +433,13 @@ async function applyActions({
           fetcher: githubFetcher,
           telegramFetcher
         });
-        results.push(`PR #${pullRequestNumber}: ${result.message}`);
-      }
+        return `PR #${pullRequestNumber}: ${result.message}`;
+      }));
+      const results = batchResults.map((result, index) =>
+        result.status === "fulfilled"
+          ? result.value
+          : `PR #${action.pullRequestNumbers[index]}: Batch item failed - ${result.reason instanceof Error ? result.reason.message : "unknown error"}. Review the PR comment for next steps.`
+      );
       summaries.push(`Batch merge results for ${repository.full_name}:\n${results.join("\n")}`);
     } else {
       const result = await executePullRequestAction({

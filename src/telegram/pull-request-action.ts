@@ -92,6 +92,8 @@ export async function executePullRequestAction({
     };
   }
 
+  let state: Awaited<ReturnType<typeof getGitHubPullRequestState>> | null = null;
+  let installationTokenValue: string | null = null;
   try {
     const installationToken = await createGitHubInstallationToken({
       appId: githubAppId,
@@ -99,7 +101,8 @@ export async function executePullRequestAction({
       privateKey: githubPrivateKey,
       fetcher
     });
-    const state = await getGitHubPullRequestState({
+    installationTokenValue = installationToken.token;
+    state = await getGitHubPullRequestState({
       owner: repository.owner,
       repository: repository.name,
       pullRequestNumber: command.pullRequestNumber,
@@ -144,7 +147,7 @@ export async function executePullRequestAction({
       };
     }
 
-    return await handleMerge({
+    const mergeResult = await handleMerge({
       database,
       maintainerId,
       repository,
@@ -158,6 +161,18 @@ export async function executePullRequestAction({
       fetcher,
       telegramFetcher
     });
+    if (command.kind === "merge" && mergeResult.outcome === "pull_request_action_blocked") {
+      await postMergeFailureComment({
+        owner: repository.owner,
+        repository: repository.name,
+        pullRequestNumber: command.pullRequestNumber,
+        token: installationToken.token,
+        state,
+        reason: mergeResult.message,
+        fetcher
+      });
+    }
+    return mergeResult;
   } catch (error) {
     console.error(JSON.stringify({
       log: "telegram_pull_request_action_failed",
@@ -167,6 +182,17 @@ export async function executePullRequestAction({
       message: error instanceof Error ? error.message : "unknown_error"
     }));
     const detail = error instanceof GitHubApiError ? ` ${error.message}` : "";
+    if (command.kind === "merge" && state !== null && installationTokenValue !== null) {
+      await postMergeFailureComment({
+        owner: repository.owner,
+        repository: repository.name,
+        pullRequestNumber: command.pullRequestNumber,
+        token: installationTokenValue,
+        state,
+        reason: detail.trim() || "The merge action failed before GitHub returned a detailed reason.",
+        fetcher
+      });
+    }
     return {
       outcome: "pull_request_action_failed",
       message: `Action failed - ${repository.full_name} PR #${command.pullRequestNumber}.${detail} No further action was taken.`
@@ -322,4 +348,70 @@ function blocked(message: string): {
   message: string;
 } {
   return { outcome: "pull_request_action_blocked", message };
+}
+
+async function postMergeFailureComment({
+  owner,
+  repository,
+  pullRequestNumber,
+  token,
+  state,
+  reason,
+  fetcher
+}: {
+  owner: string;
+  repository: string;
+  pullRequestNumber: number;
+  token: string;
+  state: Awaited<ReturnType<typeof getGitHubPullRequestState>>;
+  reason: string;
+  fetcher?: typeof fetch;
+}): Promise<void> {
+  const conflict = /conflict|not mergeable|merge conflict/i.test(reason) || state.mergeable === false;
+  const nextSteps = conflict
+    ? [
+        "1. Update the branch with the latest `main`.",
+        "2. Resolve the merge conflicts locally.",
+        "3. Run the test suite, commit, and push the fix.",
+        "4. MergeKeeper will automatically re-review the new head commit."
+      ]
+    : /preview deployment|required deployment/i.test(reason)
+      ? [
+          "1. Authorize or complete the required Preview deployment, or update the repository ruleset.",
+          "2. Retry the merge after GitHub reports the deployment successfully."
+        ]
+      : [
+          "1. Check the linked GitHub status/check details below.",
+          "2. Fix the reported issue or update the repository rule.",
+          "3. Push a new commit or retry after the check becomes eligible."
+        ];
+
+  try {
+    await createGitHubIssueComment({
+      owner,
+      repository,
+      issueNumber: pullRequestNumber,
+      token,
+      body: [
+        "**MergeKeeper merge status**",
+        "",
+        `PR state: **${state.state}**`,
+        `Mergeability: **${state.mergeable === null ? "unknown" : state.mergeable ? "mergeable" : "conflicts / not mergeable"}**`,
+        "",
+        "Reason:",
+        reason,
+        "",
+        "Next steps:",
+        ...nextSteps
+      ].join("\n"),
+      fetcher
+    });
+  } catch (commentError) {
+    console.error(JSON.stringify({
+      log: "github_merge_failure_comment_failed",
+      repository: `${owner}/${repository}`,
+      pullRequestNumber,
+      message: commentError instanceof Error ? commentError.message : "unknown_error"
+    }));
+  }
 }
