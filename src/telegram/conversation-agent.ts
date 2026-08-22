@@ -424,7 +424,11 @@ async function applyActions({
 
             if (reviewFailure === null) {
               const reviewEvent = await findPullRequestEventByNumber(database, maintainerId, repository.id, pullRequestNumber);
-              if (reviewEvent?.status === "review_failed") {
+              if (reviewEvent !== null && ["merged", "merged_by_maintainer"].includes(reviewEvent.status)) {
+                results.push(`PR #${pullRequestNumber}: Already merged by MergeKeeper during review.`);
+                continue;
+              }
+              if (reviewEvent !== null && ["needs_changes", "out_of_scope", "needs_maintainer_decision", "review_failed"].includes(reviewEvent.status)) {
                 reviewFailure = reviewEvent.review_summary ?? "Automated review failed before a verdict was produced.";
               }
             }
