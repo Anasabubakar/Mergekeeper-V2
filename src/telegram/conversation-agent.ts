@@ -128,7 +128,8 @@ export async function handleConversationalTelegramMessage({
   }, TYPING_HEARTBEAT_MS);
 
   try {
-    const result = await runConversationAgent(database, maintainerId, provider, aiFetcher ?? fetcher, hasExplicitReviewOverride(text), contextText);
+    const deterministicBatch = parseDeterministicBatchCommand(text, contextText);
+    const result = deterministicBatch ?? await runConversationAgent(database, maintainerId, provider, aiFetcher ?? fetcher, hasExplicitReviewOverride(text), contextText);
     const actionSummary = await applyActions({
       database,
       maintainerId,
@@ -556,6 +557,37 @@ function hasExplicitReviewOverride(value: string): boolean {
     || /\bmerge\b[\s\S]{0,30}\banyway\b/i.test(value)
     || /\b(?:ignore|bypass|skip)\b[\s\S]{0,30}\b(?:ci|vercel)\b/i.test(value)
     || /\b(?:despite|regardless of)\b[\s\S]{0,30}\b(?:ci|vercel)\b/i.test(value);
+}
+
+function parseDeterministicBatchCommand(text: string, contextText?: string | null): ConversationResult | null {
+  const combined = [contextText ?? "", text].join("\n");
+  if (!/\bmerge\b/i.test(text) || !/\bone\s+by\s+one\b/i.test(text)) return null;
+
+  const repository = combined.match(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\b/)?.[1];
+  const range = combined.match(/(?:prs?|pull\s+requests?)\s*#?(\d+)\s*(?:to|-)\s*#?(\d+)/i);
+  if (repository === undefined || range === null) return null;
+
+  const first = Number.parseInt(range[1], 10);
+  const last = Number.parseInt(range[2], 10);
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || last < first || last - first >= 20) return null;
+
+  const excluded = new Set<number>();
+  const exclusionPattern = /\b(?:exempt\w*|except\w*|exclud\w*|skip\w*)\b[\s\S]{0,24}?#?\s*(\d+)/gi;
+  for (const match of text.matchAll(exclusionPattern)) {
+    const number = Number.parseInt(match[1], 10);
+    if (Number.isSafeInteger(number)) excluded.add(number);
+  }
+
+  const pullRequestNumbers = [];
+  for (let number = first; number <= last; number += 1) {
+    if (!excluded.has(number)) pullRequestNumbers.push(number);
+  }
+  if (pullRequestNumbers.length === 0) return null;
+
+  return {
+    reply: `I’ll review and merge ${repository} PRs ${pullRequestNumbers.map((number) => "#" + number).join(", ")} sequentially${excluded.size === 0 ? "." : `, skipping ${[...excluded].map((number) => "#" + number).join(", ")}.`}`,
+    actions: [{ kind: "merge_batch", repository, pullRequestNumbers }]
+  };
 }
 function isRecord(value: unknown): value is Record<string, any> { return typeof value === "object" && value !== null && !Array.isArray(value); }
 
