@@ -456,6 +456,101 @@ test("validates one linked issue, persists assignment state, and sends the new-P
   assert.equal(kv.values.get("github:delivery:delivery-123"), "completed");
 });
 
+test("re-reviews a PR on synchronize when its head SHA changed", async () => {
+  const encryptedProviderKey = await encryptProviderApiKey("sk-test-provider-key", {
+    maintainerId: 7,
+    encryptionKey
+  });
+  const database = createSynchronizeDatabase(encryptedProviderKey);
+  const kv = createKv();
+  const githubRequests = [];
+  const telegramRequests = [];
+  let aiCalls = 0;
+  let background;
+  const synchronizePayload = JSON.parse(createSingleIssuePayload());
+  synchronizePayload.action = "synchronize";
+  synchronizePayload.pull_request.head.sha = "def456";
+
+  const response = await handleGitHubWebhook(
+    createRequest(JSON.stringify(synchronizePayload), {
+      "x-github-delivery": "sync-delivery-456"
+    }),
+    {
+      DB: database,
+      AI_CONFIG_ENCRYPTION_KEY: encryptionKey,
+      GITHUB_APP_ID: "4355710",
+      GITHUB_APP_PRIVATE_KEY: privateKey,
+      GITHUB_WEBHOOK_SECRET: secret,
+      KV: kv,
+      TELEGRAM_BOT_TOKEN: "1234567890:telegram-test-token"
+    },
+    {
+      githubFetcher: async (input, init) => {
+        const request = new Request(input, init);
+        githubRequests.push(request);
+
+        if (request.url.endsWith("/access_tokens")) {
+          return Response.json({ token: "ghs_example-installation-token", expires_at: "2026-08-16T13:00:00Z" }, { status: 201 });
+        }
+        if (request.url.endsWith("/issues/42")) return issueResponse();
+        if (request.url.endsWith("/issues/73/comments")) {
+          return Response.json({ id: 994, html_url: "https://github.com/example-org/example-repo/pull/73#issuecomment-994" });
+        }
+        if (request.url.endsWith("/pulls/73") && request.headers.get("accept")?.includes("application/vnd.github.diff")) {
+          return new Response("diff --git a/src/state.ts b/src/state.ts\n+await saveReview();");
+        }
+        if (request.url.includes("/check-runs")) {
+          return Response.json({ total_count: 1, check_runs: [{ status: "completed", conclusion: "success" }] });
+        }
+        if (request.url.includes("/status?")) {
+          return Response.json({ state: "success", total_count: 0, statuses: [] });
+        }
+        if (request.url.endsWith("/pulls/73")) {
+          return Response.json({ state: "open", draft: false, head: { sha: "def456" }, mergeable: true });
+        }
+        if (request.url.endsWith("/reviews")) {
+          return Response.json({ id: 995, state: "APPROVED", html_url: "https://github.com/example-org/example-repo/pull/73#pullrequestreview-995" });
+        }
+        throw new Error("Unexpected GitHub request: " + request.url);
+      },
+      aiFetcher: async () => {
+        aiCalls += 1;
+        return Response.json({
+          choices: [{ message: { content: JSON.stringify({
+            scope: "in_scope",
+            verdict: "clean",
+            summary: "The updated change still matches the issue and repository guidance.",
+            findings: []
+          }) } }]
+        });
+      },
+      telegramFetcher: async (input, init) => {
+        telegramRequests.push(new Request(input, init));
+        return Response.json({ ok: true, result: { message_id: 96 } });
+      },
+      waitUntil: (promise) => {
+        background = promise;
+      }
+    }
+  );
+
+  assert.equal(response.status, 202);
+  await background;
+  assert.equal(aiCalls, 1);
+  const reviewRequest = githubRequests.find((request) => request.url.endsWith("/reviews"));
+  assert.notEqual(reviewRequest, undefined);
+  assert.equal((await reviewRequest.json()).commit_id, "def456");
+  const reviewComment = githubRequests.find((request) => request.url.endsWith("/issues/73/comments"));
+  assert.notEqual(reviewComment, undefined);
+  assert.match((await reviewComment.json()).body, /MergeKeeper review/);
+  const reviewInsert = database.statements
+    .filter((statement) => statement.sql.includes("INSERT INTO pr_events"))
+    .at(-1);
+  assert.equal(reviewInsert.bindings[13], "def456");
+  assert.equal(reviewInsert.bindings[14], "sync-delivery-456");
+  assert.equal(kv.values.get("github:delivery:sync-delivery-456"), "completed");
+});
+
 test("merges a reviewed PR when a check-run webhook confirms passing CI", async () => {
   const database = createDatabase([
     {
@@ -1150,6 +1245,40 @@ function createDatabase(firstResults, allResults = []) {
     }
   };
 
+  return database;
+}
+
+function createSynchronizeDatabase(encryptedProviderKey) {
+  const database = createDatabase([], []);
+  const oldEvent = reviewedPullRequestEvent();
+  const newEvent = { ...oldEvent, last_reviewed_head_sha: "def456", last_delivery_id: "sync-delivery-456" };
+  let pullRequestEventReads = 0;
+  const originalPrepare = database.prepare.bind(database);
+  database.prepare = (sql) => {
+    const statement = originalPrepare(sql);
+    if (sql.includes("FROM github_installations gi")) {
+      statement.first = async () => ({ maintainer_id: 7, telegram_user_id: 812345678, github_installation_id: 222333444 });
+    } else if (sql.includes("FROM repos") && sql.includes("github_repository_id")) {
+      statement.first = async () => repositoryRow();
+    } else if (sql.includes("FROM issues_assignments")) {
+      statement.first = async () => ({ assignee_handle: "@OctoCat", assignee_github_id: 12345 });
+    } else if (sql.includes("FROM pull_request_controls")) {
+      statement.first = async () => null;
+    } else if (sql.includes("FROM pr_events")) {
+      statement.first = async () => pullRequestEventReads++ === 0 ? oldEvent : newEvent;
+    } else if (sql.includes("FROM maintainers") && sql.includes("ai_base_url")) {
+      statement.first = async () => ({
+        ai_base_url: "https://api.example.test/v1",
+        ai_model: "gpt-5.6-sol",
+        ai_api_key_ciphertext: encryptedProviderKey.ciphertext,
+        ai_api_key_nonce: encryptedProviderKey.nonce,
+        ai_api_key_version: encryptedProviderKey.version
+      });
+    } else if (sql.includes("FROM issue_controls")) {
+      statement.first = async () => null;
+    }
+    return statement;
+  };
   return database;
 }
 
