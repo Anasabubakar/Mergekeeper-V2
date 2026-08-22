@@ -140,7 +140,7 @@ export async function composeGroupVerdict({
 }): Promise<string> {
   const responseFormat = provider.responseFormat ?? "openai_chat";
   const endpoint = createProviderEndpoint(provider, responseFormat);
-  const instruction = "Write the short group verdict for this MergeKeeper PR review. State what happened and why in one or two concise sentences. Use the supplied status and review summary; do not invent facts, list findings, or address the group. Return plain text only.";
+  const instruction = "Write the short group verdict for this MergeKeeper PR review. State what happened and why in one or two concise sentences. Use the supplied status and review summary; do not invent facts, list findings, or address the group. Never say the PR was closed. Say it was merged only when status is merged or merged_by_maintainer. Return plain text only.";
   const input = JSON.stringify({ repository, pullRequestNumber, status, reviewSummary });
   let response: Response;
   try {
@@ -166,7 +166,14 @@ export async function composeGroupVerdict({
   if (!response.ok) throw new AiProviderError("AI provider group verdict request failed with " + response.status, response.status);
   const content = extractProviderText(payload, responseFormat)?.replace(/[\r\n]+/g, " ").trim();
   if (content === undefined || content === null || content.length === 0 || content.length > 500) throw new AiProviderError("AI provider group verdict response was malformed");
+  if (/\bclos(?:e|ed|ing)\b/i.test(content) || (!isMergedStatus(status) && /\bmerg(?:e|ed|ing)\b/i.test(content))) {
+    return `${reviewSummary} No merge or close action was taken.`;
+  }
   return content;
+}
+
+function isMergedStatus(status: string): boolean {
+  return status === "merged" || status === "merged_by_maintainer";
 }
 
 function buildSystemPrompt(reviewStrictness: ReviewStrictness): string {

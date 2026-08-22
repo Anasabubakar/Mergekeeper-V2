@@ -185,12 +185,24 @@ async function reviewOneGroupPullRequest({ database, env, settingMaintainerId, r
     await reviewPullRequestOnDemand({ env, repository: { owner: repository.owner, name: repository.name, fullName: repository.full_name, repositoryId: repository.github_repository_id, installationId: repository.github_installation_id }, pullRequestNumber, delivery: `telegram-group:${repository.id}:${pullRequestNumber}:${Date.now()}`, githubFetcher, aiFetcher, telegramFetcher });
     const event = await findPullRequestEventByNumber(database, settingMaintainerId, repository.id, pullRequestNumber);
     const reviewSummary = event?.review_summary ?? "The review did not produce a result.";
+    const waitingVerdict = formatWaitingForMaintainerVerdict(repository.full_name, pullRequestNumber, event?.status ?? null);
+    if (waitingVerdict !== null) return waitingVerdict;
     const provider = env.AI_CONFIG_ENCRYPTION_KEY === undefined ? null : await loadAiProviderConfig(database, settingMaintainerId, env.AI_CONFIG_ENCRYPTION_KEY);
     return provider === null ? `${repository.full_name} #${pullRequestNumber}: ${reviewSummary}` : `${repository.full_name} #${pullRequestNumber}: ${await composeGroupVerdict({ provider, repository: repository.full_name, pullRequestNumber, status: event?.status ?? "review_failed", reviewSummary, fetcher: aiFetcher })}`;
   } catch (error) {
     console.error(JSON.stringify({ log: "telegram_group_review_failed", repository: repository.full_name, pullRequestNumber, message: error instanceof Error ? error.message : "unknown_error" }));
     return `${repository.full_name} #${pullRequestNumber}: review could not be completed; check the PR comments.`;
   }
+}
+
+export function formatWaitingForMaintainerVerdict(repository: string, pullRequestNumber: number, status: string | null): string | null {
+  if (status === "missing_linked_issue") {
+    return `${repository} #${pullRequestNumber}: No linked issue was found. The PR remains open and is waiting for the maintainer's decision.`;
+  }
+  if (status === "multiple_linked_issues" || status === "linked_issue_unresolved") {
+    return `${repository} #${pullRequestNumber}: The issue scope is ambiguous. The PR remains open and is waiting for the maintainer's decision.`;
+  }
+  return null;
 }
 
 function formatGroupSettings(groups: TelegramGroupRow[]): string {
