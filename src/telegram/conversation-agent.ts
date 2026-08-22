@@ -390,56 +390,73 @@ async function applyActions({
       });
       summaries.push(summary);
     } else if (action.kind === "merge_batch") {
-      const batchResults = await Promise.allSettled(action.pullRequestNumbers.map(async (pullRequestNumber) => {
-        if (action.reviewOverride !== true) {
-          await reviewPullRequestOnDemand({
-            env: {
-              DB: database,
-              GITHUB_APP_ID: githubAppId as Env["GITHUB_APP_ID"],
-              GITHUB_APP_PRIVATE_KEY: githubPrivateKey,
-              GITHUB_WEBHOOK_SECRET: githubWebhookSecret,
-              AI_CONFIG_ENCRYPTION_KEY: encryptionKey,
-              TELEGRAM_BOT_TOKEN: telegramToken
+      const results: string[] = [];
+      for (const pullRequestNumber of action.pullRequestNumbers) {
+        try {
+          let reviewFailure: string | null = null;
+          if (action.reviewOverride !== true) {
+            try {
+              await reviewPullRequestOnDemand({
+                env: {
+                  DB: database,
+                  GITHUB_APP_ID: githubAppId as Env["GITHUB_APP_ID"],
+                  GITHUB_APP_PRIVATE_KEY: githubPrivateKey,
+                  GITHUB_WEBHOOK_SECRET: githubWebhookSecret,
+                  AI_CONFIG_ENCRYPTION_KEY: encryptionKey,
+                  TELEGRAM_BOT_TOKEN: telegramToken
+                },
+                repository: {
+                  owner: repository.owner,
+                  name: repository.name,
+                  fullName: repository.full_name,
+                  repositoryId: repository.github_repository_id,
+                  installationId: repository.github_installation_id
+                },
+                pullRequestNumber,
+                delivery: `telegram-review:${repository.id}:${pullRequestNumber}:${Date.now()}`,
+                githubFetcher,
+                aiFetcher: aiFetcher ?? fetch,
+                telegramFetcher
+              });
+            } catch (error) {
+              reviewFailure = error instanceof Error ? error.message : "Automated review failed before a verdict was produced.";
+            }
+
+            if (reviewFailure === null) {
+              const reviewEvent = await findPullRequestEventByNumber(database, maintainerId, repository.id, pullRequestNumber);
+              if (reviewEvent?.status === "review_failed") {
+                reviewFailure = reviewEvent.review_summary ?? "Automated review failed before a verdict was produced.";
+              }
+            }
+          }
+
+          if (reviewFailure !== null) {
+            results.push(`PR #${pullRequestNumber}: Review failed (${reviewFailure}); merge skipped for this PR.`);
+            continue;
+          }
+
+          const result = await executePullRequestAction({
+            command: {
+              kind: "merge",
+              repository: repository.full_name,
+              pullRequestNumber,
+              ...(action.reviewOverride === true ? { reviewOverride: true } : {}),
+              ...(action.mergeMethod === undefined ? {} : { mergeMethod: action.mergeMethod })
             },
-            repository: {
-              owner: repository.owner,
-              name: repository.name,
-              fullName: repository.full_name,
-              repositoryId: repository.github_repository_id,
-              installationId: repository.github_installation_id
-            },
-            pullRequestNumber,
-            delivery: `telegram-review:${repository.id}:${pullRequestNumber}:${Date.now()}`,
-            githubFetcher,
-            aiFetcher: aiFetcher ?? fetch,
+            database,
+            maintainerId,
+            chatId,
+            token: telegramToken,
+            githubAppId,
+            githubPrivateKey,
+            fetcher: githubFetcher,
             telegramFetcher
           });
+          results.push(`PR #${pullRequestNumber}: ${result.message}`);
+        } catch (error) {
+          results.push(`PR #${pullRequestNumber}: Batch item failed - ${error instanceof Error ? error.message : "unknown error"}. Review the PR comment for next steps.`);
         }
-
-        const result = await executePullRequestAction({
-          command: {
-            kind: "merge",
-            repository: repository.full_name,
-            pullRequestNumber,
-            ...(action.reviewOverride === true ? { reviewOverride: true } : {}),
-            ...(action.mergeMethod === undefined ? {} : { mergeMethod: action.mergeMethod })
-          },
-          database,
-          maintainerId,
-          chatId,
-          token: telegramToken,
-          githubAppId,
-          githubPrivateKey,
-          fetcher: githubFetcher,
-          telegramFetcher
-        });
-        return `PR #${pullRequestNumber}: ${result.message}`;
-      }));
-      const results = batchResults.map((result, index) =>
-        result.status === "fulfilled"
-          ? result.value
-          : `PR #${action.pullRequestNumbers[index]}: Batch item failed - ${result.reason instanceof Error ? result.reason.message : "unknown error"}. Review the PR comment for next steps.`
-      );
+      }
       summaries.push(`Batch merge results for ${repository.full_name}:\n${results.join("\n")}`);
     } else {
       const result = await executePullRequestAction({
