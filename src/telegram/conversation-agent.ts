@@ -128,8 +128,12 @@ export async function handleConversationalTelegramMessage({
   }, TYPING_HEARTBEAT_MS);
 
   try {
-    const deterministicBatch = parseDeterministicBatchCommand(text, contextText);
-    const result = deterministicBatch ?? await runConversationAgent(database, maintainerId, provider, aiFetcher ?? fetcher, hasExplicitReviewOverride(text), contextText);
+    const deterministicRepositories = /\bmerge\b/i.test(text) && /\brev(?:iew|ew|eiw)\w*\b/i.test(text) && /\b(?:pr|pull\s+request)\b/i.test(text) && /\d+/.test(text)
+      ? await listActiveRepositories(database, maintainerId)
+      : [];
+    const deterministicAction = parseDeterministicReviewMergeCommand(text, contextText, deterministicRepositories)
+      ?? parseDeterministicBatchCommand(text, contextText, deterministicRepositories);
+    const result = deterministicAction ?? await runConversationAgent(database, maintainerId, provider, aiFetcher ?? fetcher, hasExplicitReviewOverride(text), contextText);
     const actionSummary = await applyActions({
       database,
       maintainerId,
@@ -559,11 +563,11 @@ function hasExplicitReviewOverride(value: string): boolean {
     || /\b(?:despite|regardless of)\b[\s\S]{0,30}\b(?:ci|vercel)\b/i.test(value);
 }
 
-function parseDeterministicBatchCommand(text: string, contextText?: string | null): ConversationResult | null {
+function parseDeterministicBatchCommand(text: string, contextText?: string | null, repositories: Awaited<ReturnType<typeof listActiveRepositories>> = []): ConversationResult | null {
   const combined = [contextText ?? "", text].join("\n");
   if (!/\bmerge\b/i.test(text) || !/\bone\s+by\s+one\b/i.test(text)) return null;
 
-  const repository = combined.match(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\b/)?.[1];
+  const repository = resolveDeterministicRepository(combined, repositories);
   const range = combined.match(/(?:prs?|pull\s+requests?)\s*#?(\d+)\s*(?:to|-)\s*#?(\d+)/i);
   if (repository === undefined || range === null) return null;
 
@@ -588,6 +592,32 @@ function parseDeterministicBatchCommand(text: string, contextText?: string | nul
     reply: `I’ll review and merge ${repository} PRs ${pullRequestNumbers.map((number) => "#" + number).join(", ")} sequentially${excluded.size === 0 ? "." : `, skipping ${[...excluded].map((number) => "#" + number).join(", ")}.`}`,
     actions: [{ kind: "merge_batch", repository, pullRequestNumbers }]
   };
+}
+
+function parseDeterministicReviewMergeCommand(text: string, contextText?: string | null, repositories: Awaited<ReturnType<typeof listActiveRepositories>> = []): ConversationResult | null {
+  const combined = [contextText ?? "", text].join("\n");
+  if (!/\bmerge\b/i.test(text) || !/\brev(?:iew|ew|eiw)\w*\b/i.test(text)) return null;
+
+  const repository = resolveDeterministicRepository(combined, repositories);
+  const pullRequestNumber = Number.parseInt(combined.match(/(?:prs?|pull\s+requests?)\s*#?(\d+)/i)?.[1] ?? "", 10);
+  if (repository === undefined || !Number.isSafeInteger(pullRequestNumber) || pullRequestNumber <= 0) return null;
+
+  return {
+    reply: `I’ll review ${repository} PR #${pullRequestNumber}, then attempt the merge.`,
+    actions: [{ kind: "review", repository, pullRequestNumber, mergeAfter: true }]
+  };
+}
+
+function resolveDeterministicRepository(text: string, repositories: Awaited<ReturnType<typeof listActiveRepositories>>): string | undefined {
+  const fullName = text.match(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\b/)?.[1];
+  if (fullName !== undefined) return fullName;
+  const shortName = text.match(/\bon\s+([A-Za-z0-9_.-]+)\b/i)?.[1];
+  if (shortName === undefined) return undefined;
+  return repositories.find((repository) =>
+    repository.name.toLowerCase() === shortName.toLowerCase() ||
+    repository.owner.toLowerCase() === shortName.toLowerCase() ||
+    repository.full_name.toLowerCase() === shortName.toLowerCase()
+  )?.full_name;
 }
 function isRecord(value: unknown): value is Record<string, any> { return typeof value === "object" && value !== null && !Array.isArray(value); }
 
