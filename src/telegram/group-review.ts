@@ -5,6 +5,7 @@ import { claimTelegramGroup, getTelegramGroup, listTelegramGroupsForMaintainer, 
 import { reviewPullRequestOnDemand } from "../github/webhook.ts";
 import { loadAiProviderConfig } from "../db/ai-provider.ts";
 import { composeGroupVerdict } from "../review/llm-review.ts";
+import { formatTelegramPrVerdict } from "../messages/templates.ts";
 import { editTelegramMessage, sendTelegramMessage, sendTelegramTypingAction, type TelegramReplyMarkup } from "./bot-api.ts";
 
 export function parseGroupReviewPrUrl(text: string): { repository: string; pullRequestNumber: number } | null {
@@ -158,7 +159,7 @@ export async function handleGroupTelegramMessage({
     try {
       const verdicts: string[] = [];
       for (const item of parsed) verdicts.push(await reviewOneGroupPullRequest({ database, env, settingMaintainerId: setting.maintainer_id, repositoryReference: item.repository, pullRequestNumber: item.pullRequestNumber, chatId, messageId, githubFetcher, aiFetcher, telegramFetcher }));
-      await sendGroupMessage({ token, chatId, text: verdicts.join("\n"), replyToMessageId: messageId, fetcher: telegramFetcher, waitUntil });
+      await sendGroupMessage({ token, chatId, text: verdicts.join("\n\n"), replyToMessageId: messageId, fetcher: telegramFetcher, waitUntil });
     } catch (error) {
       console.error(JSON.stringify({ log: "telegram_group_review_failed", chatId, messageId, message: error instanceof Error ? error.message : "unknown_error" }));
       await sendGroupMessage({ token, chatId, text: "The review could not be started. Check the PR and Worker logs.", replyToMessageId: messageId, fetcher: telegramFetcher, waitUntil }).catch(() => undefined);
@@ -180,27 +181,28 @@ async function sendGroupMessage({ token, chatId, text, replyToMessageId, fetcher
 
 async function reviewOneGroupPullRequest({ database, env, settingMaintainerId, repositoryReference, pullRequestNumber, githubFetcher, aiFetcher, telegramFetcher }: { database: D1Database; env: Pick<Env, "DB" | "GITHUB_APP_ID" | "GITHUB_APP_PRIVATE_KEY" | "GITHUB_WEBHOOK_SECRET" | "AI_CONFIG_ENCRYPTION_KEY" | "TELEGRAM_BOT_TOKEN">; settingMaintainerId: number; repositoryReference: string; pullRequestNumber: number; chatId: number; messageId: number; githubFetcher?: typeof fetch; aiFetcher?: typeof fetch; telegramFetcher?: typeof fetch }): Promise<string> {
   const repository = await findRepositoryByFullName(database, settingMaintainerId, repositoryReference);
-  if (repository === null || repository.active !== 1) return `${repositoryReference} #${pullRequestNumber}: repository is not connected.`;
+  if (repository === null || repository.active !== 1) return formatTelegramPrVerdict({ repository: repositoryReference, pullRequestNumber, status: "review_failed", verdict: "Repository is not connected." });
   try {
     await reviewPullRequestOnDemand({ env, repository: { owner: repository.owner, name: repository.name, fullName: repository.full_name, repositoryId: repository.github_repository_id, installationId: repository.github_installation_id }, pullRequestNumber, delivery: `telegram-group:${repository.id}:${pullRequestNumber}:${Date.now()}`, githubFetcher, aiFetcher, telegramFetcher });
     const event = await findPullRequestEventByNumber(database, settingMaintainerId, repository.id, pullRequestNumber);
     const reviewSummary = event?.review_summary ?? "The review did not produce a result.";
     const waitingVerdict = formatWaitingForMaintainerVerdict(repository.full_name, pullRequestNumber, event?.status ?? null);
-    if (waitingVerdict !== null) return waitingVerdict;
+    if (waitingVerdict !== null) return formatTelegramPrVerdict({ repository: repository.full_name, pullRequestNumber, status: event?.status ?? null, verdict: waitingVerdict });
     const provider = env.AI_CONFIG_ENCRYPTION_KEY === undefined ? null : await loadAiProviderConfig(database, settingMaintainerId, env.AI_CONFIG_ENCRYPTION_KEY);
-    return provider === null ? `${repository.full_name} #${pullRequestNumber}: ${reviewSummary}` : `${repository.full_name} #${pullRequestNumber}: ${await composeGroupVerdict({ provider, repository: repository.full_name, pullRequestNumber, status: event?.status ?? "review_failed", reviewSummary, fetcher: aiFetcher })}`;
+    const verdict = provider === null ? reviewSummary : await composeGroupVerdict({ provider, repository: repository.full_name, pullRequestNumber, status: event?.status ?? "review_failed", reviewSummary, fetcher: aiFetcher });
+    return formatTelegramPrVerdict({ repository: repository.full_name, pullRequestNumber, status: event?.status ?? null, verdict });
   } catch (error) {
     console.error(JSON.stringify({ log: "telegram_group_review_failed", repository: repository.full_name, pullRequestNumber, message: error instanceof Error ? error.message : "unknown_error" }));
-    return `${repository.full_name} #${pullRequestNumber}: review could not be completed; check the PR comments.`;
+    return formatTelegramPrVerdict({ repository: repository.full_name, pullRequestNumber, status: "review_failed", verdict: "Review could not be completed; check the PR comments." });
   }
 }
 
 export function formatWaitingForMaintainerVerdict(repository: string, pullRequestNumber: number, status: string | null): string | null {
   if (status === "missing_linked_issue") {
-    return `${repository} #${pullRequestNumber}: No linked issue was found. The PR remains open and is waiting for the maintainer's decision.`;
+    return "No linked issue was found. The PR remains open and is waiting for the maintainer's decision.";
   }
   if (status === "multiple_linked_issues" || status === "linked_issue_unresolved") {
-    return `${repository} #${pullRequestNumber}: The issue scope is ambiguous. The PR remains open and is waiting for the maintainer's decision.`;
+    return "The issue scope is ambiguous. The PR remains open and is waiting for the maintainer's decision.";
   }
   return null;
 }

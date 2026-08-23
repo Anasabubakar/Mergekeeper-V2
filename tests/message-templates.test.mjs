@@ -5,6 +5,8 @@ import {
   formatTelegramNewPr,
   formatTelegramOutOfScope,
   formatTelegramPreMergeStatus,
+  formatTelegramPrVerdict,
+  formatTelegramPrResult,
   formatTelegramReviewOutcome,
   formatGitHubMergeComment
 } from "../src/messages/templates.ts";
@@ -44,6 +46,32 @@ test("formats an explicit review outcome", () => {
     ciStatus: "pending",
     action: "Waiting for CI before merge."
   }), /Review complete/);
+});
+
+test("formats a readable dynamic PR verdict", () => {
+  assert.equal(formatTelegramPrVerdict({
+    repository: "AfriWage/AfriWage",
+    pullRequestNumber: 155,
+    status: "merged_by_maintainer",
+    verdict: "This PR was merged after implementing retry handling."
+  }), "\u2705 Merged \u2014 AfriWage/AfriWage #155\nThis PR was merged after implementing retry handling.");
+
+  assert.equal(formatTelegramPrVerdict({
+    repository: "AfriWage/AfriWage",
+    pullRequestNumber: 154,
+    status: "awaiting_ci",
+    verdict: "The review passed. MergeKeeper is waiting for CI."
+  }), "\u23f3 Awaiting CI \u2014 AfriWage/AfriWage #154\nThe review passed. MergeKeeper is waiting for CI.");
+});
+
+test("formats a separated PR result with review and action labels", () => {
+  assert.equal(formatTelegramPrResult({
+    repository: "AfriWage/AfriWage",
+    pullRequestNumber: 154,
+    status: "awaiting_ci",
+    reviewSummary: "The SDK and receipt APIs now handle every payment operation.",
+    action: "Merge is waiting for CI."
+  }), "\u23f3 Awaiting CI \u2014 AfriWage/AfriWage #154\nReview: The SDK and receipt APIs now handle every payment operation.\nAction: Merge is waiting for CI.");
 });
 
 test("formats the fixed out-of-scope escalation", () => {

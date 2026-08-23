@@ -60,6 +60,37 @@ export function formatTelegramReviewOutcome(input: {
   ].join("\n");
 }
 
+export function formatTelegramPrVerdict(input: {
+  repository: string;
+  pullRequestNumber: number;
+  status: string | null;
+  verdict: string;
+}): string {
+  const status = telegramPrStatus(input.status);
+  return [
+    status.marker + " " + status.label + " \u2014 " + singleLine(input.repository) + " #" + input.pullRequestNumber,
+    singleLine(input.verdict)
+  ].join("\n");
+}
+
+export function formatTelegramPrResult(input: {
+  repository: string;
+  pullRequestNumber: number;
+  status: string | null;
+  reviewSummary?: string | null;
+  action?: string | null;
+}): string {
+  const status = telegramPrStatus(input.status);
+  const lines = [status.marker + " " + status.label + " \u2014 " + singleLine(input.repository) + " #" + input.pullRequestNumber];
+  if (input.reviewSummary !== undefined && input.reviewSummary !== null && input.reviewSummary.trim().length > 0) {
+    lines.push("Review: " + singleLine(input.reviewSummary));
+  }
+  if (input.action !== undefined && input.action !== null && input.action.trim().length > 0) {
+    lines.push("Action: " + singleLine(input.action));
+  }
+  return lines.join("\n");
+}
+
 export function formatGitHubMergeComment(input: {
   mergeMethod: "squash" | "merge";
   assignmentStatus: string | null;
@@ -96,4 +127,27 @@ export function formatTelegramOutOfScope(input: {
 
 function singleLine(value: string): string {
   return value.replace(/[\r\n\t ]+/g, " ").trim();
+}
+
+function telegramPrStatus(status: string | null): { marker: string; label: string } {
+  switch (status) {
+    case "merged":
+    case "merged_by_maintainer":
+      return { marker: "\u2705", label: "Merged" };
+    case "awaiting_ci":
+      return { marker: "\u23f3", label: "Awaiting CI" };
+    case "needs_changes":
+      return { marker: "\u274c", label: "Needs changes" };
+    case "out_of_scope":
+      return { marker: "\u26a0\ufe0f", label: "Out of scope" };
+    case "missing_linked_issue":
+    case "multiple_linked_issues":
+    case "linked_issue_unresolved":
+    case "needs_maintainer_decision":
+      return { marker: "\u26a0\ufe0f", label: "Maintainer decision needed" };
+    case "review_failed":
+      return { marker: "\u274c", label: "Review failed" };
+    default:
+      return { marker: "\u26a0\ufe0f", label: "Review result" };
+  }
 }

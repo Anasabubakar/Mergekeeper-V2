@@ -6,7 +6,8 @@ import {
   parseGroupReviewControl,
   parseGroupReviewPrUrl,
   parseGroupReviewPrUrls,
-  parsePrivateGroupReviewCommand
+  parsePrivateGroupReviewCommand,
+  formatWaitingForMaintainerVerdict
 } from "../src/telegram/group-review.ts";
 
 test("parses a GitHub PR URL without fetching it", () => {
@@ -43,4 +44,11 @@ test("parses the short in-group enablement command", () => {
   assert.deepEqual(parseGroupReviewControl("/mergekeeper-on@MergeKeeperBot"), { enabled: true });
   assert.deepEqual(parseGroupReviewControl("/mergekeeper_on"), { enabled: true });
   assert.deepEqual(parseGroupReviewControl("/mergekeeper_off"), { enabled: false });
+});
+
+test("keeps maintainer-decision verdict text free of duplicate PR headings", () => {
+  assert.equal(
+    formatWaitingForMaintainerVerdict("example-org/example-repo", 73, "missing_linked_issue"),
+    "No linked issue was found. The PR remains open and is waiting for the maintainer's decision."
+  );
 });

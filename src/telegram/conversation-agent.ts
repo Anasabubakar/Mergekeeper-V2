@@ -18,6 +18,7 @@ import { sendTelegramMessage, sendTelegramTypingAction } from "./bot-api.ts";
 import { executePullRequestAction } from "./pull-request-action.ts";
 import { reviewPullRequestOnDemand } from "../github/webhook.ts";
 import { extractProviderText } from "../ai/provider-response.ts";
+import { formatTelegramPrResult } from "../messages/templates.ts";
 
 const MAX_RESPONSE_BYTES = 512 * 1024;
 const MAX_REPLY_LENGTH = 4000;
@@ -346,7 +347,12 @@ async function applyActions({
         telegramFetcher
       });
       const reviewEvent = await findPullRequestEventByNumber(database, maintainerId, repository.id, action.pullRequestNumber);
-      summaries.push(`Review completed - ${repository.full_name} PR #${action.pullRequestNumber}: ${reviewEvent?.review_summary ?? "check the PR thread for the result."}`);
+      summaries.push(formatTelegramPrResult({
+        repository: repository.full_name,
+        pullRequestNumber: action.pullRequestNumber,
+        status: reviewEvent?.status ?? "review_failed",
+        reviewSummary: reviewEvent?.review_summary ?? "Check the PR thread for the result."
+      }));
       if (action.mergeAfter === true) {
         const mergeResult = await executePullRequestAction({
           command: {
@@ -425,7 +431,7 @@ async function applyActions({
             if (reviewFailure === null) {
               const reviewEvent = await findPullRequestEventByNumber(database, maintainerId, repository.id, pullRequestNumber);
               if (reviewEvent !== null && ["merged", "merged_by_maintainer"].includes(reviewEvent.status)) {
-                results.push(`PR #${pullRequestNumber}: Already merged by MergeKeeper during review.`);
+                results.push(formatTelegramPrResult({ repository: repository.full_name, pullRequestNumber, status: reviewEvent.status, reviewSummary: reviewEvent.review_summary, action: "Already merged by MergeKeeper during review." }));
                 continue;
               }
               if (reviewEvent !== null && ["needs_changes", "out_of_scope", "needs_maintainer_decision", "review_failed"].includes(reviewEvent.status)) {
@@ -435,7 +441,8 @@ async function applyActions({
           }
 
           if (reviewFailure !== null) {
-            results.push(`PR #${pullRequestNumber}: Review failed (${reviewFailure}); merge skipped for this PR.`);
+            const failedEvent = await findPullRequestEventByNumber(database, maintainerId, repository.id, pullRequestNumber);
+            results.push(formatTelegramPrResult({ repository: repository.full_name, pullRequestNumber, status: failedEvent?.status ?? "review_failed", reviewSummary: failedEvent?.review_summary ?? reviewFailure, action: "Merge skipped for this PR." }));
             continue;
           }
 
@@ -456,12 +463,13 @@ async function applyActions({
             fetcher: githubFetcher,
             telegramFetcher
           });
-          results.push(`PR #${pullRequestNumber}: ${result.message}`);
+          const mergedEvent = await findPullRequestEventByNumber(database, maintainerId, repository.id, pullRequestNumber);
+          results.push(formatTelegramPrResult({ repository: repository.full_name, pullRequestNumber, status: result.outcome === "pull_request_action_completed" ? "merged_by_maintainer" : mergedEvent?.status ?? "needs_maintainer_decision", reviewSummary: mergedEvent?.review_summary, action: result.message }));
         } catch (error) {
-          results.push(`PR #${pullRequestNumber}: Batch item failed - ${error instanceof Error ? error.message : "unknown error"}. Review the PR comment for next steps.`);
+          results.push(formatTelegramPrResult({ repository: repository.full_name, pullRequestNumber, status: "review_failed", action: `Batch item failed - ${error instanceof Error ? error.message : "unknown error"}. Review the PR comment for next steps.` }));
         }
       }
-      summaries.push(`Batch merge results for ${repository.full_name}:\n${results.join("\n")}`);
+      summaries.push(`Batch merge results \u2014 ${repository.full_name}\n\n${results.join("\n\n")}`);
     } else {
       const result = await executePullRequestAction({
         command: action.kind === "comment"
