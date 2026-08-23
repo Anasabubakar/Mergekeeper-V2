@@ -12,6 +12,12 @@ export interface GitHubCiStatus {
   state: GitHubCiState;
   checkCount: number;
   ignoredFailures?: string[];
+  failures?: GitHubCiFailure[];
+}
+
+export interface GitHubCiFailure {
+  name: string;
+  detailsUrl?: string;
 }
 
 export async function getGitHubCiStatus({
@@ -92,6 +98,7 @@ function evaluateCiStatus(
   let hasPendingCheck = false;
   let hasFailingCheck = false;
   const ignoredFailures: string[] = [];
+  const failures: GitHubCiFailure[] = [];
 
   for (const rawCheckRun of rawCheckRuns) {
     if (!isRecord(rawCheckRun) || typeof rawCheckRun.status !== "string") {
@@ -113,6 +120,7 @@ function evaluateCiStatus(
         ignoredFailures.push("Vercel authorization");
       } else {
         hasFailingCheck = true;
+        failures.push(ciFailure(rawCheckRun, "GitHub check"));
       }
     }
   }
@@ -129,6 +137,7 @@ function evaluateCiStatus(
         if (isVercelAuthorizationFailure(status)) ignoredFailures.push("Vercel authorization");
       }
       if (nonIgnoredFailures.length > 0) hasFailingCheck = true;
+      failures.push(...nonIgnoredFailures.map((status) => ciFailure(status, "GitHub status")));
     } else if (combinedState === "pending") {
       hasPendingCheck = true;
     } else if (combinedState !== "success") {
@@ -137,7 +146,12 @@ function evaluateCiStatus(
   }
 
   if (hasFailingCheck) {
-    return { state: "failing", checkCount, ...ignoredFailuresField(ignoredFailures) };
+    return {
+      state: "failing",
+      checkCount,
+      ...ignoredFailuresField(ignoredFailures),
+      ...(failures.length === 0 ? {} : { failures })
+    };
   }
 
   if (hasPendingCheck) {
@@ -145,6 +159,23 @@ function evaluateCiStatus(
   }
 
   return { state: "passing", checkCount, ...ignoredFailuresField(ignoredFailures) };
+}
+
+function ciFailure(value: Record<string, unknown>, fallbackName: string): GitHubCiFailure {
+  const name = typeof value.name === "string" && value.name.trim().length > 0
+    ? value.name.trim()
+    : typeof value.context === "string" && value.context.trim().length > 0
+      ? value.context.trim()
+      : fallbackName;
+  const candidateUrl = typeof value.details_url === "string"
+    ? value.details_url
+    : typeof value.target_url === "string"
+      ? value.target_url
+      : null;
+  return {
+    name,
+    ...(candidateUrl !== null && /^https?:\/\//i.test(candidateUrl) ? { detailsUrl: candidateUrl } : {})
+  };
 }
 
 function ignoredFailuresField(ignoredFailures: string[]): { ignoredFailures?: string[] } {

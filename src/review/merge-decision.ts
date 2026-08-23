@@ -11,6 +11,7 @@ import {
   getGitHubPullRequestState,
   mergeGitHubPullRequest
 } from "../github/merge-client.ts";
+import { postPullRequestBlockComment } from "../github/merge-feedback.ts";
 import {
   createGitHubPullRequestReview,
   upsertGitHubIssueComment
@@ -33,6 +34,7 @@ export type MergeDecisionOutcome =
   | "held"
   | "merged"
   | "merge_failed"
+  | "merge_conflict"
   | "not_open";
 
 export async function evaluateMergeDecision({
@@ -76,6 +78,7 @@ export async function evaluateMergeDecision({
 
   let ciState: GitHubCiState;
   let ignoredCiFailures: string[] = [];
+  let ciFailures: Awaited<ReturnType<typeof getGitHubCiStatus>>["failures"];
 
   try {
     const ci = await getGitHubCiStatus({
@@ -87,6 +90,7 @@ export async function evaluateMergeDecision({
     });
     ciState = ci.state;
     ignoredCiFailures = ci.ignoredFailures ?? [];
+    ciFailures = ci.failures;
   } catch (error) {
     console.error(
       JSON.stringify({
@@ -110,28 +114,28 @@ export async function evaluateMergeDecision({
   );
 
   if (ciState !== "passing") {
+    if (ciState === "failing") {
+      const current = await readPullRequestStateOrFallback({ repository, pullRequestNumber: pullRequest.pr_number, headSha, installationToken, githubFetcher });
+      await tryPostPullRequestBlockComment({
+        repository,
+        pullRequestNumber: pullRequest.pr_number,
+        installationToken,
+        state: current,
+        blocker: {
+          kind: "ci",
+          state: ciState,
+          ...(ciFailures === undefined ? {} : { failures: ciFailures })
+        },
+        githubFetcher
+      });
+    }
     return ciOutcome(ciState);
   }
 
-  let current;
-
+  let current: Awaited<ReturnType<typeof getGitHubPullRequestState>>;
   try {
-    current = await getGitHubPullRequestState({
-      owner: repository.owner,
-      repository: repository.name,
-      pullRequestNumber: pullRequest.pr_number,
-      token: installationToken,
-      fetcher: githubFetcher
-    });
-  } catch (error) {
-    console.error(
-      JSON.stringify({
-        log: "github_pull_request_state_failed",
-        repository: repository.full_name,
-        pullRequestNumber: pullRequest.pr_number,
-        message: error instanceof Error ? error.message : "unknown_error"
-      })
-    );
+    current = await readPullRequestState({ repository, pullRequestNumber: pullRequest.pr_number, installationToken, githubFetcher });
+  } catch {
     return "decision_failed";
   }
 
@@ -145,6 +149,18 @@ export async function evaluateMergeDecision({
 
   if (current.headSha !== headSha) {
     return "head_changed";
+  }
+
+  if (current.mergeable === false) {
+    await tryPostPullRequestBlockComment({
+      repository,
+      pullRequestNumber: pullRequest.pr_number,
+      installationToken,
+      state: current,
+      blocker: { kind: "merge_conflict" },
+      githubFetcher
+    });
+    return "merge_conflict";
   }
 
   const claimed = await claimPullRequestDecision(
@@ -237,6 +253,15 @@ export async function evaluateMergeDecision({
         "merge_failed"
       );
 
+      await tryPostPullRequestBlockComment({
+        repository,
+        pullRequestNumber: pullRequest.pr_number,
+        installationToken,
+        state: current,
+        blocker: { kind: "merge_failed", reason: merge.message },
+        githubFetcher
+      });
+
       try {
         await sendTelegramMessage({
           token: telegramToken,
@@ -317,6 +342,16 @@ export async function evaluateMergeDecision({
       })
     );
 
+    const failureReason = error instanceof Error ? error.message : "The merge decision failed without a detailed reason.";
+    await tryPostPullRequestBlockComment({
+      repository,
+      pullRequestNumber: pullRequest.pr_number,
+      installationToken,
+      state: current,
+      blocker: { kind: "merge_failed", reason: failureReason },
+      githubFetcher
+    });
+
     try {
       await sendTelegramMessage({
         token: telegramToken,
@@ -326,7 +361,7 @@ export async function evaluateMergeDecision({
           repository.full_name +
           " #" +
           pullRequest.pr_number +
-          "\nNo merge was completed. Manual review is required.",
+          "\n" + failureReason + "\nActionable details were posted on the PR.",
         fetcher: telegramFetcher
       });
     } catch (notificationError) {
@@ -342,6 +377,91 @@ export async function evaluateMergeDecision({
     }
 
     return "decision_failed";
+  }
+}
+
+async function tryPostPullRequestBlockComment({
+  repository,
+  pullRequestNumber,
+  installationToken,
+  state,
+  blocker,
+  githubFetcher
+}: {
+  repository: RepositoryRow;
+  pullRequestNumber: number;
+  installationToken: string;
+  state: Awaited<ReturnType<typeof getGitHubPullRequestState>>;
+  blocker: Parameters<typeof postPullRequestBlockComment>[0]["blocker"];
+  githubFetcher?: typeof fetch;
+}): Promise<void> {
+  try {
+    await postPullRequestBlockComment({
+      owner: repository.owner,
+      repository: repository.name,
+      pullRequestNumber,
+      token: installationToken,
+      state,
+      blocker,
+      fetcher: githubFetcher
+    });
+  } catch (error) {
+    console.error(JSON.stringify({
+      log: "github_merge_block_comment_failed",
+      repository: repository.full_name,
+      pullRequestNumber,
+      message: error instanceof Error ? error.message : "unknown_error"
+    }));
+  }
+}
+
+async function readPullRequestState({
+  repository,
+  pullRequestNumber,
+  installationToken,
+  githubFetcher
+}: {
+  repository: RepositoryRow;
+  pullRequestNumber: number;
+  installationToken: string;
+  githubFetcher?: typeof fetch;
+}): Promise<Awaited<ReturnType<typeof getGitHubPullRequestState>>> {
+  try {
+    return await getGitHubPullRequestState({
+      owner: repository.owner,
+      repository: repository.name,
+      pullRequestNumber,
+      token: installationToken,
+      fetcher: githubFetcher
+    });
+  } catch (error) {
+    console.error(JSON.stringify({
+      log: "github_pull_request_state_failed",
+      repository: repository.full_name,
+      pullRequestNumber,
+      message: error instanceof Error ? error.message : "unknown_error"
+    }));
+    throw error;
+  }
+}
+
+async function readPullRequestStateOrFallback({
+  repository,
+  pullRequestNumber,
+  headSha,
+  installationToken,
+  githubFetcher
+}: {
+  repository: RepositoryRow;
+  pullRequestNumber: number;
+  headSha: string;
+  installationToken: string;
+  githubFetcher?: typeof fetch;
+}): Promise<Awaited<ReturnType<typeof getGitHubPullRequestState>>> {
+  try {
+    return await readPullRequestState({ repository, pullRequestNumber, installationToken, githubFetcher });
+  } catch {
+    return { state: "open", draft: false, headSha, mergeable: null };
   }
 }
 

@@ -76,6 +76,100 @@ test("blocks auto-merge when no CI is reported", async () => {
   assert.deepEqual(database.statements[1].bindings.slice(0, 2), ["missing", "delivery-2"]);
 });
 
+test("comments actionable rebase steps when a clean PR has merge conflicts", async () => {
+  const database = createDatabase([result({ changes: 1 })]);
+  const requests = [];
+
+  const outcome = await evaluateMergeDecision({
+    database,
+    maintainerId: 7,
+    repository,
+    pullRequest,
+    deliveryId: "delivery-conflict",
+    installationToken: "ghs_example-token",
+    telegramUserId: 812345678,
+    telegramToken: "1234567890:telegram-test-token",
+    githubFetcher: async (input, init) => {
+      const request = new Request(input, init);
+      requests.push(request);
+      if (request.url.includes("/check-runs")) {
+        return Response.json({ total_count: 1, check_runs: [{ status: "completed", conclusion: "success" }] });
+      }
+      if (request.url.includes("/status?")) {
+        return Response.json({ state: "pending", total_count: 0, statuses: [] });
+      }
+      if (request.url.endsWith("/pulls/73")) {
+        return Response.json({ state: "open", draft: false, head: { sha: "abc123" }, base: { ref: "develop" }, mergeable: false });
+      }
+      if (request.url.includes("/issues/73/comments?per_page=100")) return Response.json([]);
+      if (request.url.endsWith("/issues/73/comments")) {
+        return Response.json({ id: 993, html_url: "https://github.com/example-org/example-repo/pull/73#issuecomment-993" });
+      }
+      throw new Error("Unexpected GitHub request: " + request.url);
+    }
+  });
+
+  assert.equal(outcome, "merge_conflict");
+  assert.equal(requests.some((request) => request.url.endsWith("/reviews")), false);
+  assert.equal(requests.some((request) => request.url.endsWith("/merge")), false);
+  const commentRequest = requests.find((request) => request.url.endsWith("/issues/73/comments"));
+  const body = (await commentRequest.json()).body;
+  assert.match(body, /merge conflicts with the current base branch/);
+  assert.match(body, /rebase or merge `develop`/);
+  assert.match(body, /automatically re-review/);
+});
+
+test("comments the failing CI check and its details URL", async () => {
+  const database = createDatabase([result({ changes: 1 })]);
+  const requests = [];
+
+  const outcome = await evaluateMergeDecision({
+    database,
+    maintainerId: 7,
+    repository,
+    pullRequest,
+    deliveryId: "delivery-ci-failure",
+    installationToken: "ghs_example-token",
+    telegramUserId: 812345678,
+    telegramToken: "1234567890:telegram-test-token",
+    githubFetcher: async (input, init) => {
+      const request = new Request(input, init);
+      requests.push(request);
+      if (request.url.includes("/check-runs")) {
+        return Response.json({
+          total_count: 1,
+          check_runs: [{
+            name: "Lint, type-check & build",
+            status: "completed",
+            conclusion: "failure",
+            details_url: "https://github.com/example-org/example-repo/actions/runs/123"
+          }]
+        });
+      }
+      if (request.url.includes("/status?")) {
+        return Response.json({ state: "pending", total_count: 0, statuses: [] });
+      }
+      if (request.url.endsWith("/pulls/73")) {
+        return Response.json({ state: "open", draft: false, head: { sha: "abc123" }, mergeable: true });
+      }
+      if (request.url.includes("/issues/73/comments?per_page=100")) return Response.json([]);
+      if (request.url.endsWith("/issues/73/comments")) {
+        return Response.json({ id: 993, html_url: "https://github.com/example-org/example-repo/pull/73#issuecomment-993" });
+      }
+      throw new Error("Unexpected GitHub request: " + request.url);
+    }
+  });
+
+  assert.equal(outcome, "ci_failing");
+  assert.equal(requests.some((request) => request.url.endsWith("/reviews")), false);
+  assert.equal(requests.some((request) => request.url.endsWith("/merge")), false);
+  const commentRequest = requests.find((request) => request.url.endsWith("/issues/73/comments"));
+  const body = (await commentRequest.json()).body;
+  assert.match(body, /`Lint, type-check & build`/);
+  assert.match(body, /actions\/runs\/123/);
+  assert.match(body, /Commit and push the fix/);
+});
+
 test("approves but does not merge when repository merge permission is disabled", async () => {
   const database = createDatabase([
     result({ changes: 1 }),

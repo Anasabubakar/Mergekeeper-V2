@@ -12,6 +12,7 @@ export interface GitHubPullRequestState {
   draft: boolean;
   headSha: string;
   mergeable: boolean | null;
+  baseRef?: string;
 }
 
 export interface GitHubMergeResult {
@@ -54,6 +55,7 @@ export async function getGitHubPullRequestState({
   );
   const payload = await readGitHubJson(response, "pull request state");
   const head = isRecord(payload.head) ? payload.head : null;
+  const base = isRecord(payload.base) ? payload.base : null;
 
   if (
     typeof payload.state !== "string" ||
@@ -75,7 +77,8 @@ export async function getGitHubPullRequestState({
     state: payload.state,
     draft: payload.draft,
     headSha: head.sha,
-    mergeable: payload.mergeable
+    mergeable: payload.mergeable,
+    ...(typeof base?.ref === "string" && base.ref.length > 0 ? { baseRef: base.ref } : {})
   };
 }
 

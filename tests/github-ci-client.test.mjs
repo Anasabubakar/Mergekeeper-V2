@@ -114,7 +114,11 @@ test("keeps real failing statuses as blockers", async () => {
           })
   });
 
-  assert.deepEqual(result, { state: "failing", checkCount: 2 });
+  assert.deepEqual(result, {
+    state: "failing",
+    checkCount: 2,
+    failures: [{ name: "CI", detailsUrl: "https://github.com" }]
+  });
 });
 
 test("prioritizes failing checks over pending checks", async () => {
@@ -135,7 +139,11 @@ test("prioritizes failing checks over pending checks", async () => {
         : Response.json({ state: "pending", total_count: 0, statuses: [] })
   });
 
-  assert.deepEqual(result, { state: "failing", checkCount: 2 });
+  assert.deepEqual(result, {
+    state: "failing",
+    checkCount: 2,
+    failures: [{ name: "GitHub check" }]
+  });
 });
 
 test("fails closed when a CI response is incomplete", async () => {

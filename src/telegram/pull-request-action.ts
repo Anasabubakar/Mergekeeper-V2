@@ -5,6 +5,7 @@ import {
   getGitHubPullRequestState,
   mergeGitHubPullRequest
 } from "../github/merge-client.ts";
+import { postPullRequestBlockComment } from "../github/merge-feedback.ts";
 import {
   createGitHubIssueComment,
   upsertGitHubIssueComment,
@@ -163,13 +164,13 @@ export async function executePullRequestAction({
       telegramFetcher
     });
     if (command.kind === "merge" && mergeResult.outcome === "pull_request_action_blocked") {
-      await postMergeFailureComment({
+      await postBlockCommentBestEffort({
         owner: repository.owner,
         repository: repository.name,
         pullRequestNumber: command.pullRequestNumber,
         token: installationToken.token,
         state,
-        reason: mergeResult.message,
+        blocker: { kind: "merge_failed", reason: mergeResult.message },
         fetcher
       });
     }
@@ -184,13 +185,13 @@ export async function executePullRequestAction({
     }));
     const detail = error instanceof GitHubApiError ? ` ${error.message}` : "";
     if (command.kind === "merge" && state !== null && installationTokenValue !== null) {
-      await postMergeFailureComment({
+      await postBlockCommentBestEffort({
         owner: repository.owner,
         repository: repository.name,
         pullRequestNumber: command.pullRequestNumber,
         token: installationTokenValue,
         state,
-        reason: detail.trim() || "The merge action failed before GitHub returned a detailed reason.",
+        blocker: { kind: "merge_failed", reason: detail.trim() || "The merge action failed before GitHub returned a detailed reason." },
         fetcher
       });
     }
@@ -353,71 +354,17 @@ function blocked(message: string): {
   return { outcome: "pull_request_action_blocked", message };
 }
 
-async function postMergeFailureComment({
-  owner,
-  repository,
-  pullRequestNumber,
-  token,
-  state,
-  reason,
-  fetcher
-}: {
-  owner: string;
-  repository: string;
-  pullRequestNumber: number;
-  token: string;
-  state: Awaited<ReturnType<typeof getGitHubPullRequestState>>;
-  reason: string;
-  fetcher?: typeof fetch;
-}): Promise<void> {
-  const conflict = /conflict|not mergeable|merge conflict/i.test(reason) || state.mergeable === false;
-  const nextSteps = conflict
-    ? [
-        "1. Update the branch with the latest `main`.",
-        "2. Resolve the merge conflicts locally.",
-        "3. Run the test suite, commit, and push the fix.",
-        "4. MergeKeeper will automatically re-review the new head commit."
-      ]
-    : /preview deployment|required deployment/i.test(reason)
-      ? [
-          "1. Authorize or complete the required Preview deployment, or update the repository ruleset.",
-          "2. Retry the merge after GitHub reports the deployment successfully."
-        ]
-      : [
-          "1. Check the linked GitHub status/check details below.",
-          "2. Fix the reported issue or update the repository rule.",
-          "3. Push a new commit or retry after the check becomes eligible."
-        ];
-
+async function postBlockCommentBestEffort(
+  input: Parameters<typeof postPullRequestBlockComment>[0]
+): Promise<void> {
   try {
-    await upsertGitHubIssueComment({
-      owner,
-      repository,
-      issueNumber: pullRequestNumber,
-      token,
-      marker: "<!-- mergekeeper:merge-status -->",
-      legacyPrefixes: ["**MergeKeeper merge status**"],
-      body: [
-        "<!-- mergekeeper:merge-status -->",
-        "**MergeKeeper merge status**",
-        "",
-        `PR state: **${state.state}**`,
-        `Mergeability: **${state.mergeable === null ? "unknown" : state.mergeable ? "mergeable" : "conflicts / not mergeable"}**`,
-        "",
-        "Reason:",
-        reason,
-        "",
-        "Next steps:",
-        ...nextSteps
-      ].join("\n"),
-      fetcher
-    });
-  } catch (commentError) {
+    await postPullRequestBlockComment(input);
+  } catch (error) {
     console.error(JSON.stringify({
       log: "github_merge_failure_comment_failed",
-      repository: `${owner}/${repository}`,
-      pullRequestNumber,
-      message: commentError instanceof Error ? commentError.message : "unknown_error"
+      repository: `${input.owner}/${input.repository}`,
+      pullRequestNumber: input.pullRequestNumber,
+      message: error instanceof Error ? error.message : "unknown_error"
     }));
   }
 }
