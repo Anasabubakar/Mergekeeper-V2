@@ -120,6 +120,34 @@ test("returns an ordinary natural-language reply without requiring action JSON",
   assert.equal(database.statements.some((statement) => statement.sql.includes("INSERT INTO telegram_conversations")), true);
 });
 
+test("unwraps a malformed reply-only JSON envelope instead of exposing it in Telegram", async () => {
+  const messages = [];
+  const database = createDatabase({
+    firstResults: [providerRow(), null],
+    allResults: [result({ results: [repositoryRow()] }), result({ results: [] }), result({ results: [] }), result({ results: [] })]
+  });
+
+  const handled = await handleConversationalTelegramMessage({
+    database,
+    maintainerId: 1,
+    encryptionKey,
+    text: "https://github.com/example-org/example-repo/pull/73",
+    chatId: 6276900263,
+    token: "123:test",
+    fetcher: async (input, init) => {
+      const request = new Request(input, init);
+      messages.push({ url: request.url, body: await request.json() });
+      if (request.url.includes("api.telegram.org")) return telegramResponse(request);
+      return Response.json({
+        choices: [{ message: { content: '{"reply":"I see PR #73 ("Fix validation"). Would you like me to review it?","actions":[]}' } }]
+      });
+    }
+  });
+
+  assert.equal(handled, "conversation_replied");
+  assert.equal(messages.at(-1).body.text, 'I see PR #73 ("Fix validation"). Would you like me to review it?');
+});
+
 test("applies a validated action returned in a JSON code fence", async () => {
   const messages = [];
   const database = createDatabase({

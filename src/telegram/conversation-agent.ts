@@ -495,10 +495,33 @@ function parseConversationResponse(value: string | null, allowReviewOverride = f
 
   const parsed = parseJsonObject(value);
   if (parsed === null) {
+    const recoveredReply = recoverMalformedReplyOnlyEnvelope(value);
+    if (recoveredReply !== null) {
+      return { reply: recoveredReply, actions: [] };
+    }
+    if (value.trimStart().startsWith("{")) {
+      throw new AiConversationResponseError();
+    }
     return { reply: value.trim(), actions: [] };
   }
 
   return validateConversationResult(parsed, allowReviewOverride);
+}
+
+function recoverMalformedReplyOnlyEnvelope(value: string): string | null {
+  const trimmed = value.trim();
+  const prefix = /^\{\s*"reply"\s*:\s*"/i.exec(trimmed);
+  const suffix = /"\s*,\s*"actions"\s*:\s*\[\s*\]\s*\}$/i.exec(trimmed);
+  if (prefix === null || suffix === null || suffix.index <= prefix[0].length) return null;
+  const reply = trimmed
+    .slice(prefix[0].length, suffix.index)
+    .replace(/\\n/g, "\n")
+    .replace(/\\r/g, "\r")
+    .replace(/\\t/g, "\t")
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, "\\")
+    .trim();
+  return reply.length === 0 || reply.length > MAX_REPLY_LENGTH ? null : reply;
 }
 
 function validateConversationResult(value: Record<string, unknown>, allowReviewOverride = false): ConversationResult {
