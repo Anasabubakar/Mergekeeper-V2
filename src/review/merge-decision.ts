@@ -12,8 +12,8 @@ import {
   mergeGitHubPullRequest
 } from "../github/merge-client.ts";
 import {
-  createGitHubIssueComment,
-  createGitHubPullRequestReview
+  createGitHubPullRequestReview,
+  upsertGitHubIssueComment
 } from "../github/review-client.ts";
 import { sendTelegramMessage } from "../telegram/bot-api.ts";
 import {
@@ -273,12 +273,14 @@ export async function evaluateMergeDecision({
     );
 
     try {
-      await createGitHubIssueComment({
+      await upsertGitHubIssueComment({
         owner: repository.owner,
         repository: repository.name,
         issueNumber: pullRequest.pr_number,
         token: installationToken,
-        body: formatGitHubMergeComment({
+        marker: "<!-- mergekeeper:merged -->",
+        legacyPrefixes: ["**Merged**"],
+        body: "<!-- mergekeeper:merged -->\n" + formatGitHubMergeComment({
           mergeMethod: repository.merge_method,
           assignmentStatus: pullRequest.assignment_status,
           linkedIssueNumber: pullRequest.linked_issue_number,

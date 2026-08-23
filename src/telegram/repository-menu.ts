@@ -39,6 +39,7 @@ export async function sendTelegramHelp({
       "MergeKeeper commands",
       "/repo - Repository settings",
       "/status - Connection status",
+      "/check [owner/repo] - Check all open PR statuses",
       "/groups - Telegram group review settings",
       "/ai - AI provider settings",
       "/mcp - MCP server settings",

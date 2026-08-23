@@ -4,7 +4,8 @@ import test from "node:test";
 import { GitHubApiError } from "../src/github/app-auth.ts";
 import {
   createGitHubIssueComment,
-  createGitHubPullRequestReview
+  createGitHubPullRequestReview,
+  upsertGitHubIssueComment
 } from "../src/github/review-client.ts";
 
 const token = "ghs_example-installation-token";
@@ -113,4 +114,38 @@ test("rejects malformed successful write responses", async () => {
     }),
     /response was malformed/
   );
+});
+
+test("updates an existing MergeKeeper issue comment instead of creating a duplicate", async () => {
+  const requests = [];
+  const result = await upsertGitHubIssueComment({
+    owner: "example-org",
+    repository: "example-repo",
+    issueNumber: 73,
+    token,
+    marker: "<!-- mergekeeper:review -->",
+    body: "<!-- mergekeeper:review -->\n**MergeKeeper review**\n\nUpdated summary.",
+    fetcher: async (input, init) => {
+      const request = new Request(input, init);
+      requests.push(request);
+      if (request.method === "GET") {
+        return Response.json([{
+          id: 993,
+          body: "<!-- mergekeeper:review -->\n**MergeKeeper review**\n\nOld summary.",
+          html_url: "https://github.com/example-org/example-repo/pull/73#issuecomment-993"
+        }]);
+      }
+      return Response.json({
+        id: 993,
+        html_url: "https://github.com/example-org/example-repo/pull/73#issuecomment-993"
+      });
+    }
+  });
+
+  assert.equal(result.action, "updated");
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].method, "GET");
+  assert.equal(requests[1].method, "PATCH");
+  assert.equal(requests[1].url, "https://api.github.com/repos/example-org/example-repo/issues/comments/993");
+  assert.equal((await requests[1].json()).body.includes("Updated summary."), true);
 });

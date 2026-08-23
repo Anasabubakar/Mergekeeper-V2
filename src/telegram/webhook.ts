@@ -58,6 +58,8 @@ import { handleConversationalTelegramMessage } from "./conversation-agent.ts";
 import { parsePullRequestActionCommand } from "./pull-request-action-command.ts";
 import { handlePullRequestAction } from "./pull-request-action.ts";
 import { handleGroupTelegramMessage, handlePrivateGroupReviewCommand, handleTelegramGroupSettingsCallback, parsePrivateGroupReviewCommand, registerTelegramGroupMembership, sendTelegramGroupSettings } from "./group-review.ts";
+import { createGitHubInstallationToken } from "../github/app-auth.ts";
+import { listGitHubOpenPullRequests } from "../github/pull-request-client.ts";
 
 const MAX_TELEGRAM_PAYLOAD_BYTES = 1024 * 1024;
 const TELEGRAM_SECRET_HEADER = "x-telegram-bot-api-secret-token";
@@ -330,6 +332,60 @@ export async function handleTelegramWebhook(
       return jsonResponse({ accepted: true, handled: "status" }, 202);
     }
 
+    if (command?.name === "check") {
+      const repository = await resolveControlRepository(env.DB, maintainer.id, command.argument?.trim() || null);
+      if (repository === "repository_required") {
+        await sendTelegramMessage({ token: env.TELEGRAM_BOT_TOKEN, chatId: metadata.chatId, text: "Which repository? Use /check owner/repo.", fetcher: dependencies.telegramFetcher });
+        return jsonResponse({ accepted: true, handled: "check_repository_required" }, 202);
+      }
+      if (repository === "not_connected") {
+        await sendTelegramMessage({ token: env.TELEGRAM_BOT_TOKEN, chatId: metadata.chatId, text: `Repository not connected - ${command.argument?.trim() || "no active repositories"}`, fetcher: dependencies.telegramFetcher });
+        return jsonResponse({ accepted: true, handled: "check_repository_not_connected" }, 202);
+      }
+      await sendTelegramMessage({ token: env.TELEGRAM_BOT_TOKEN, chatId: metadata.chatId, text: `Checking open PRs in ${repository.full_name}...`, fetcher: dependencies.telegramFetcher });
+      try {
+        const installationToken = await createGitHubInstallationToken({
+          appId: env.GITHUB_APP_ID,
+          installationId: repository.github_installation_id,
+          privateKey: env.GITHUB_APP_PRIVATE_KEY,
+          fetcher: dependencies.githubFetcher
+        });
+        const pullRequests = await listGitHubOpenPullRequests({
+          owner: repository.owner,
+          repository: repository.name,
+          token: installationToken.token,
+          fetcher: dependencies.githubFetcher
+        });
+        const lines = [`MergeKeeper check - ${repository.full_name}`, `Open PRs: ${pullRequests.length}`, `Auto-merge: ${repository.merge_permission === 1 ? "enabled" : "disabled"}`, ""];
+        if (pullRequests.length === 0) {
+          lines.push("No open pull requests.");
+        } else {
+          for (const pullRequest of pullRequests) {
+            const event = await findPullRequestEventByNumber(env.DB, maintainer.id, repository.id, pullRequest.number);
+            const reviewState = event === null
+              ? "not seen by MergeKeeper"
+              : event.last_reviewed_head_sha !== pullRequest.headSha
+                ? `updated since review (${event.status})`
+                : event.status;
+            const ci = event?.ci_status ?? "unknown";
+            const mergeability = pullRequest.mergeable === null ? "unknown" : pullRequest.mergeable ? "mergeable" : "conflicts";
+            lines.push(`#${pullRequest.number} - ${reviewState}; CI ${ci}; ${mergeability}${pullRequest.draft ? "; draft" : ""}`);
+          }
+        }
+        await sendTelegramMessageChunks({
+          token: env.TELEGRAM_BOT_TOKEN,
+          chatId: metadata.chatId,
+          lines,
+          fetcher: dependencies.telegramFetcher ?? fetch
+        });
+        return jsonResponse({ accepted: true, handled: "check_completed", repository: repository.full_name, pullRequests: pullRequests.length }, 202);
+      } catch (error) {
+        console.error(JSON.stringify({ log: "telegram_check_failed", maintainerId: maintainer.id, repository: repository.full_name, message: error instanceof Error ? error.message : "unknown_error" }));
+        await sendTelegramMessage({ token: env.TELEGRAM_BOT_TOKEN, chatId: metadata.chatId, text: `Check failed for ${repository.full_name}. ${error instanceof Error ? error.message : "GitHub status could not be read."}`, fetcher: dependencies.telegramFetcher });
+        return jsonResponse({ accepted: true, handled: "check_failed" }, 202);
+      }
+    }
+
     if (command?.name === "groups") {
       const handled = await sendTelegramGroupSettings({ database: env.DB, maintainerId: maintainer.id, chatId: metadata.chatId, token: env.TELEGRAM_BOT_TOKEN, telegramFetcher: dependencies.telegramFetcher });
       await syncTelegramWebhook(request, env, dependencies.telegramFetcher);
@@ -573,6 +629,37 @@ export async function handleTelegramWebhook(
       })
     );
     return jsonResponse({ error: "command_failed" }, 500);
+  }
+}
+
+async function sendTelegramMessageChunks({
+  token,
+  chatId,
+  lines,
+  fetcher
+}: {
+  token: string;
+  chatId: number;
+  lines: string[];
+  fetcher: typeof fetch;
+}): Promise<void> {
+  const maxLength = 3900;
+  const chunks: string[] = [];
+  let current = "";
+
+  for (const line of lines) {
+    const candidate = current.length === 0 ? line : current + "\n" + line;
+    if (candidate.length <= maxLength) {
+      current = candidate;
+      continue;
+    }
+    if (current.length > 0) chunks.push(current);
+    current = line.slice(0, maxLength);
+  }
+  if (current.length > 0) chunks.push(current);
+
+  for (const chunk of chunks) {
+    await sendTelegramMessage({ token, chatId, text: chunk, fetcher });
   }
 }
 

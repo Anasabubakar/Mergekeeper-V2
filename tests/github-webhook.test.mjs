@@ -397,6 +397,7 @@ test("validates one linked issue, persists assignment state, and sends the new-P
           return Response.json({ state: "pending", total_count: 0, statuses: [] });
         }
 
+        if (request.url.includes("/issues/73/comments?per_page=100")) return Response.json([]);
         if (request.url.includes("/comments")) {
           return Response.json({ id: 991, html_url: "https://github.com/example-org/example-repo/pull/73#issuecomment-991" });
         }
@@ -493,6 +494,7 @@ test("re-reviews a PR on synchronize when its head SHA changed", async () => {
           return Response.json({ token: "ghs_example-installation-token", expires_at: "2026-08-16T13:00:00Z" }, { status: 201 });
         }
         if (request.url.endsWith("/issues/42")) return issueResponse();
+        if (request.url.includes("/issues/73/comments?per_page=100")) return Response.json([]);
         if (request.url.endsWith("/issues/73/comments")) {
           return Response.json({ id: 994, html_url: "https://github.com/example-org/example-repo/pull/73#issuecomment-994" });
         }
@@ -641,6 +643,7 @@ test("merges a reviewed PR when a check-run webhook confirms passing CI", async 
           });
         }
 
+        if (request.url.includes("/issues/73/comments?per_page=100")) return Response.json([]);
         if (request.url.endsWith("/issues/73/comments")) {
           return Response.json({
             id: 993,
@@ -711,6 +714,7 @@ test("warns on GitHub and Telegram when the review finds the PR out of scope", a
           return issueResponse();
         }
 
+        if (request.url.includes("/issues/73/comments?per_page=100")) return Response.json([]);
         if (request.url.endsWith("/issues/73/comments")) {
           githubCommentRequest = request;
           return Response.json({
@@ -862,6 +866,10 @@ test("requests changes on the reviewed head when an in-scope review finds a bloc
 
         if (request.url.endsWith("/issues/42")) {
           return issueResponse();
+        }
+
+        if (request.url.includes("/issues/73/comments?per_page=100")) {
+          return Response.json([]);
         }
 
         if (request.url.endsWith("/pulls/73/reviews")) {

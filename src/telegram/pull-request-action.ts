@@ -7,6 +7,7 @@ import {
 } from "../github/merge-client.ts";
 import {
   createGitHubIssueComment,
+  upsertGitHubIssueComment,
   createGitHubPullRequestReview
 } from "../github/review-client.ts";
 import {
@@ -321,12 +322,14 @@ async function handleMerge({
 
   await updatePullRequestStatus(database, maintainerId, repository.id, pullRequestNumber, "merged_by_maintainer");
   try {
-    await createGitHubIssueComment({
+    await upsertGitHubIssueComment({
       owner: repository.owner,
       repository: repository.name,
       issueNumber: pullRequestNumber,
       token: installationToken,
-      body: formatGitHubMergeComment({
+      marker: "<!-- mergekeeper:merged -->",
+      legacyPrefixes: ["**Merged**"],
+      body: "<!-- mergekeeper:merged -->\n" + formatGitHubMergeComment({
         mergeMethod: selectedMergeMethod,
         assignmentStatus: event?.assignment_status ?? null,
         linkedIssueNumber: event?.linked_issue_number ?? null,
@@ -387,12 +390,15 @@ async function postMergeFailureComment({
         ];
 
   try {
-    await createGitHubIssueComment({
+    await upsertGitHubIssueComment({
       owner,
       repository,
       issueNumber: pullRequestNumber,
       token,
+      marker: "<!-- mergekeeper:merge-status -->",
+      legacyPrefixes: ["**MergeKeeper merge status**"],
       body: [
+        "<!-- mergekeeper:merge-status -->",
         "**MergeKeeper merge status**",
         "",
         `PR state: **${state.state}**`,

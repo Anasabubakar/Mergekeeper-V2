@@ -22,6 +22,55 @@ export interface GitHubPullRequestReviewContext {
   baseRef: string;
 }
 
+export interface GitHubOpenPullRequest {
+  number: number;
+  title: string;
+  state: string;
+  draft: boolean;
+  headSha: string;
+  mergeable: boolean | null;
+}
+
+export async function listGitHubOpenPullRequests({
+  owner,
+  repository,
+  token,
+  fetcher = fetch
+}: {
+  owner: string;
+  repository: string;
+  token: string;
+  fetcher?: typeof fetch;
+}): Promise<GitHubOpenPullRequest[]> {
+  assertRepositorySegment(owner, "GitHub repository owner");
+  assertRepositorySegment(repository, "GitHub repository name");
+  if (token.length === 0) throw new TypeError("GitHub installation token is required");
+
+  const response = await fetcher(
+    `${GITHUB_API_URL}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/pulls?state=open&per_page=100`,
+    { method: "GET", headers: { ...githubJsonHeaders(token) } }
+  );
+  const body = await readBoundedBody(response, MAX_GITHUB_PR_RESPONSE_BYTES);
+  let payload: unknown = null;
+  try {
+    payload = JSON.parse(new TextDecoder().decode(body));
+  } catch {
+    payload = null;
+  }
+  if (!response.ok) {
+    const detail = isRecord(payload) && typeof payload.message === "string" ? ": " + payload.message : "";
+    throw new GitHubApiError("GitHub open pull request list failed with " + response.status + detail, response.status, response.headers.get("x-github-request-id"));
+  }
+  if (!Array.isArray(payload)) {
+    throw new GitHubApiError("GitHub open pull request list response was malformed", response.status, response.headers.get("x-github-request-id"));
+  }
+  return payload.flatMap((item) => {
+    const head = isRecord(item) && isRecord(item.head) ? item.head : null;
+    if (!isRecord(item) || !isPositiveSafeInteger(item.number) || typeof item.title !== "string" || typeof item.state !== "string" || typeof item.draft !== "boolean" || typeof head?.sha !== "string" || head.sha.length === 0 || (item.mergeable !== undefined && item.mergeable !== null && typeof item.mergeable !== "boolean")) return [];
+    return [{ number: item.number, title: item.title, state: item.state, draft: item.draft, headSha: head.sha, mergeable: typeof item.mergeable === "boolean" ? item.mergeable : null }];
+  });
+}
+
 export async function getGitHubPullRequestReviewContext({
   owner,
   repository,

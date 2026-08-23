@@ -246,6 +246,7 @@ function passingGitHubFetcher(requests) {
       });
     }
 
+    if (request.url.includes("/issues/73/comments?per_page=100")) return Response.json([]);
     if (request.url.endsWith("/issues/73/comments")) {
       return Response.json({
         id: 993,

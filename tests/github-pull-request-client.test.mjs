@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { GitHubApiError } from "../src/github/app-auth.ts";
-import { getGitHubPullRequestDiff } from "../src/github/pull-request-client.ts";
+import { getGitHubPullRequestDiff, listGitHubOpenPullRequests } from "../src/github/pull-request-client.ts";
 
 const token = "ghs_example-installation-token";
 
@@ -82,4 +82,19 @@ test("surfaces GitHub diff failures without exposing the installation token", as
       return true;
     }
   );
+});
+
+test("lists open pull requests with current head and mergeability", async () => {
+  let capturedRequest;
+  const result = await listGitHubOpenPullRequests({
+    owner: "example-org",
+    repository: "example-repo",
+    token,
+    fetcher: async (input, init) => {
+      capturedRequest = new Request(input, init);
+      return Response.json([{ number: 73, title: "Review state", state: "open", draft: false, head: { sha: "abc123" }, mergeable: true }]);
+    }
+  });
+  assert.deepEqual(result, [{ number: 73, title: "Review state", state: "open", draft: false, headSha: "abc123", mergeable: true }]);
+  assert.equal(capturedRequest.url, "https://api.github.com/repos/example-org/example-repo/pulls?state=open&per_page=100");
 });

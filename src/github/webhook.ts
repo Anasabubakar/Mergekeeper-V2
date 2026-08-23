@@ -34,8 +34,8 @@ import { getGitHubIssue } from "./issue-client.ts";
 import { extractLinkedIssueNumbers } from "./linked-issues.ts";
 import { getGitHubPullRequestDiff, getGitHubPullRequestReviewContext } from "./pull-request-client.ts";
 import {
-  createGitHubIssueComment,
-  createGitHubPullRequestReview
+  createGitHubPullRequestReview,
+  upsertGitHubIssueComment
 } from "./review-client.ts";
 
 const MAX_GITHUB_PAYLOAD_BYTES = 25 * 1024 * 1024;
@@ -951,14 +951,16 @@ async function handlePullRequestEvent(
         fetcher: telegramFetcher
       });
       try {
-        await createGitHubIssueComment({
-          owner,
-          repository: name,
-          issueNumber: pullRequestNumber,
-          token: installationToken.token,
-          body: "**MergeKeeper review unavailable**\n\n" + (providerError === null ? "Automated review failed before a verdict was produced." : providerError.message) + "\n\nNo approval or merge action was taken.",
-          fetcher: githubFetcher
-        });
+      await upsertGitHubIssueComment({
+        owner,
+        repository: name,
+        issueNumber: pullRequestNumber,
+        token: installationToken.token,
+        marker: "<!-- mergekeeper:review-failure -->",
+        legacyPrefixes: ["**MergeKeeper review unavailable**"],
+        body: "<!-- mergekeeper:review-failure -->\n**MergeKeeper review unavailable**\n\n" + (providerError === null ? "Automated review failed before a verdict was produced." : providerError.message) + "\n\nNo approval or merge action was taken.",
+        fetcher: githubFetcher
+      });
       } catch (commentError) {
         logReviewActionFailure(fullName, pullRequestNumber, "review_failure_comment", commentError);
       }
@@ -1040,16 +1042,21 @@ async function applyReviewResult({
     });
 
     try {
-      await createGitHubIssueComment({
+      await upsertGitHubIssueComment({
         owner,
         repository: repositoryName,
         issueNumber: pullRequestNumber,
         token: installationToken,
-        body:
-          "**Needs review**\n\nLinked to `#" +
+        marker: "<!-- mergekeeper:out-of-scope -->",
+        legacyPrefixes: ["**Needs review**"],
+        body: "<!-- mergekeeper:out-of-scope -->\n" +
+          (
+        "**Needs review**\n\nLinked to `#" +
           issueNumber +
           "`, but the diff does not match the issue scope.\n\n" +
-          review.summary,
+          review.summary +
+          "\n\nReviewed commit: `" + headSha + "`."
+          ),
         fetcher: githubFetcher
       });
       await sendTelegramMessage({
@@ -1077,13 +1084,31 @@ async function applyReviewResult({
     });
 
     try {
+      const comment = await upsertGitHubIssueComment({
+        owner,
+        repository: repositoryName,
+        issueNumber: pullRequestNumber,
+        token: installationToken,
+        marker: "<!-- mergekeeper:needs-changes -->",
+        legacyPrefixes: ["**Needs changes**"],
+        body: "<!-- mergekeeper:needs-changes -->\n" + formatNeedsChangesReview(review, headSha),
+        fetcher: githubFetcher
+      });
+      if (comment.action === "unchanged") {
+        return event;
+      }
+    } catch (error) {
+      logReviewActionFailure(repository, pullRequestNumber, "needs_changes_comment", error);
+    }
+
+    try {
       await createGitHubPullRequestReview({
         owner,
         repository: repositoryName,
         pullRequestNumber,
         token: installationToken,
         event: "REQUEST_CHANGES",
-        body: formatNeedsChangesReview(review),
+        body: formatNeedsChangesReview(review, headSha),
         commitId: headSha,
         fetcher: githubFetcher
       });
@@ -1101,14 +1126,17 @@ async function applyReviewResult({
   });
 
   try {
-    await createGitHubIssueComment({
+    await upsertGitHubIssueComment({
       owner,
       repository: repositoryName,
       issueNumber: pullRequestNumber,
       token: installationToken,
-      body: formatCleanReviewComment({
+      marker: "<!-- mergekeeper:review -->",
+      legacyPrefixes: ["**MergeKeeper review**"],
+      body: "<!-- mergekeeper:review -->\n" + formatCleanReviewComment({
         issueNumber,
-        reviewSummary: review.summary
+        reviewSummary: review.summary,
+        headSha
       }),
       fetcher: githubFetcher
     });
@@ -1119,7 +1147,7 @@ async function applyReviewResult({
   return event;
 }
 
-function formatCleanReviewComment({ issueNumber, reviewSummary }: { issueNumber: number; reviewSummary: string }): string {
+function formatCleanReviewComment({ issueNumber, reviewSummary, headSha }: { issueNumber: number; reviewSummary: string; headSha: string }): string {
   return [
     "**MergeKeeper review**",
     "",
@@ -1128,6 +1156,7 @@ function formatCleanReviewComment({ issueNumber, reviewSummary }: { issueNumber:
     "",
     reviewSummary,
     "",
+    "Reviewed commit: `" + headSha + "`.",
     "CI and merge eligibility are checked separately."
   ].join("\n");
 }
@@ -1184,7 +1213,7 @@ function formatReviewDecisionAction(decision: MergeDecisionOutcome): string {
   }
 }
 
-function formatNeedsChangesReview(review: PullRequestReviewResult): string {
+function formatNeedsChangesReview(review: PullRequestReviewResult, headSha: string): string {
   const lines = ["**Needs changes**", "", review.summary];
 
   if (review.findings.length > 0) {
@@ -1198,6 +1227,8 @@ function formatNeedsChangesReview(review: PullRequestReviewResult): string {
       lines.push("- " + location + ": " + finding.message);
     }
   }
+
+  lines.push("", "Reviewed commit: `" + headSha + "`.");
 
   return lines.join("\n");
 }

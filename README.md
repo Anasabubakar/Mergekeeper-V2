@@ -17,6 +17,8 @@ Each maintainer configures an isolated OpenAI-compatible provider through their 
 
 Use these Telegram commands:
 
+- `/check [owner/repo]` - report the live state of every open PR and whether its head changed since the last MergeKeeper review
+
 - `/ai` or `/ai status` - show the current provider configuration and setup help
 - `/ai` - choose Groq, Google Gemini, HCNSEC, or configure a custom provider
 - `/ai set <https-base-url> <model>` - configure another OpenAI-compatible endpoint

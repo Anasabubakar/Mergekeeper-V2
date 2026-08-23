@@ -18,6 +18,121 @@ export interface GitHubIssueComment {
   htmlUrl: string;
 }
 
+export interface GitHubIssueCommentUpsert extends GitHubIssueComment {
+  action: "created" | "updated" | "unchanged";
+}
+
+export async function upsertGitHubIssueComment({
+  owner,
+  repository,
+  issueNumber,
+  token,
+  body,
+  marker,
+  legacyPrefixes = [],
+  fetcher = fetch
+}: {
+  owner: string;
+  repository: string;
+  issueNumber: number;
+  token: string;
+  body: string;
+  marker: string;
+  legacyPrefixes?: string[];
+  fetcher?: typeof fetch;
+}): Promise<GitHubIssueCommentUpsert> {
+  assertCommonInput(owner, repository, issueNumber, token);
+  assertBody(body);
+  if (marker.trim().length === 0 || marker.length > 200) {
+    throw new TypeError("GitHub issue comment marker is required");
+  }
+
+  const comments = await listGitHubIssueComments({ owner, repository, issueNumber, token, fetcher });
+
+  const existing = comments.find((comment) =>
+    comment.body.includes(marker) || legacyPrefixes.some((prefix) => comment.body.startsWith(prefix))
+  );
+  if (existing !== undefined) {
+    if (existing.body === body) {
+      return { id: existing.id, htmlUrl: existing.htmlUrl, action: "unchanged" };
+    }
+    const updated = await updateGitHubIssueComment({
+      owner,
+      repository,
+      commentId: existing.id,
+      token,
+      body,
+      fetcher
+    });
+    return { ...updated, action: "updated" };
+  }
+
+  const created = await createGitHubIssueComment({ owner, repository, issueNumber, token, body, fetcher });
+  return { ...created, action: "created" };
+}
+
+interface GitHubIssueCommentRecord extends GitHubIssueComment {
+  body: string;
+}
+
+async function listGitHubIssueComments({
+  owner,
+  repository,
+  issueNumber,
+  token,
+  fetcher = fetch
+}: {
+  owner: string;
+  repository: string;
+  issueNumber: number;
+  token: string;
+  fetcher?: typeof fetch;
+}): Promise<GitHubIssueCommentRecord[]> {
+  const payload = await callGitHubRequest({
+    path: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/issues/${issueNumber}/comments?per_page=100`,
+    token,
+    method: "GET",
+    operation: "issue comment list",
+    fetcher
+  });
+  if (!Array.isArray(payload)) {
+    throw new GitHubApiError("GitHub issue comment list response was malformed", 200, null);
+  }
+  return payload.flatMap((item) => {
+    if (!isRecord(item) || !isPositiveSafeInteger(item.id) || typeof item.body !== "string" || typeof item.html_url !== "string" || item.html_url.length === 0) return [];
+    return [{ id: item.id, htmlUrl: item.html_url, body: item.body }];
+  });
+}
+
+async function updateGitHubIssueComment({
+  owner,
+  repository,
+  commentId,
+  token,
+  body,
+  fetcher = fetch
+}: {
+  owner: string;
+  repository: string;
+  commentId: number;
+  token: string;
+  body: string;
+  fetcher?: typeof fetch;
+}): Promise<GitHubIssueComment> {
+  const payload = await callGitHubRequest({
+    path: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/issues/comments/${commentId}`,
+    token,
+    method: "PATCH",
+    body: { body },
+    operation: "issue comment update",
+    fetcher
+  });
+  if (!isRecord(payload) || !isPositiveSafeInteger(payload.id) || typeof payload.html_url !== "string" || payload.html_url.length === 0) {
+    throw new GitHubApiError("GitHub issue comment update response was malformed", 200, null);
+  }
+  return { id: payload.id, htmlUrl: payload.html_url };
+}
+
 export async function createGitHubPullRequestReview({
   owner,
   repository,
@@ -167,6 +282,57 @@ async function callGitHubJson({
     );
   }
 
+  return payload;
+}
+
+async function callGitHubRequest({
+  path,
+  token,
+  method,
+  body,
+  operation,
+  fetcher
+}: {
+  path: string;
+  token: string;
+  method: "GET" | "PATCH";
+  body?: Record<string, unknown>;
+  operation: string;
+  fetcher: typeof fetch;
+}): Promise<unknown> {
+  const response = await fetcher(GITHUB_API_URL + path, {
+    method,
+    headers: {
+      accept: "application/vnd.github+json",
+      authorization: "Bearer " + token,
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
+      "user-agent": GITHUB_USER_AGENT,
+      "x-github-api-version": GITHUB_API_VERSION
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) })
+  });
+  const raw = await readBoundedBody(response, MAX_GITHUB_WRITE_RESPONSE_BYTES);
+  let payload: unknown = null;
+  try {
+    payload = JSON.parse(new TextDecoder().decode(raw));
+  } catch {
+    payload = null;
+  }
+  if (!response.ok) {
+    const detail = isRecord(payload) && typeof payload.message === "string" ? ": " + payload.message : "";
+    throw new GitHubApiError(
+      "GitHub " + operation + " request failed with " + response.status + detail,
+      response.status,
+      response.headers.get("x-github-request-id")
+    );
+  }
+  if (payload === null) {
+    throw new GitHubApiError(
+      "GitHub " + operation + " response was malformed",
+      response.status,
+      response.headers.get("x-github-request-id")
+    );
+  }
   return payload;
 }
 
