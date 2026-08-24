@@ -149,3 +149,34 @@ test("updates an existing MergeKeeper issue comment instead of creating a duplic
   assert.equal(requests[1].url, "https://api.github.com/repos/example-org/example-repo/issues/comments/993");
   assert.equal((await requests[1].json()).body.includes("Updated summary."), true);
 });
+
+test("consolidates duplicate MergeKeeper comments after a concurrent create race", async () => {
+  const requests = [];
+  const result = await upsertGitHubIssueComment({
+    owner: "example-org",
+    repository: "example-repo",
+    issueNumber: 148,
+    token,
+    marker: "<!-- mergekeeper:merge-status -->",
+    body: "<!-- mergekeeper:merge-status -->\nUpdated blocker.",
+    fetcher: async (input, init) => {
+      const request = new Request(input, init);
+      requests.push(request);
+      if (request.method === "GET") {
+        return Response.json([
+          { id: 1001, body: "<!-- mergekeeper:merge-status -->\nOld blocker.", html_url: "https://github.com/example-org/example-repo/pull/148#issuecomment-1001" },
+          { id: 1002, body: "<!-- mergekeeper:merge-status -->\nDuplicate blocker.", html_url: "https://github.com/example-org/example-repo/pull/148#issuecomment-1002" }
+        ]);
+      }
+      if (request.method === "PATCH") {
+        return Response.json({ id: 1001, html_url: "https://github.com/example-org/example-repo/pull/148#issuecomment-1001" });
+      }
+      return new Response(null, { status: 204 });
+    }
+  });
+
+  assert.equal(result.action, "updated");
+  assert.equal(requests.filter((request) => request.method === "PATCH").length, 1);
+  assert.equal(requests.filter((request) => request.method === "DELETE").length, 1);
+  assert.equal(requests.find((request) => request.method === "DELETE").url.endsWith("/issues/comments/1002"), true);
+});

@@ -49,30 +49,71 @@ export async function upsertGitHubIssueComment({
 
   const comments = await listGitHubIssueComments({ owner, repository, issueNumber, token, fetcher });
 
-  const existing = comments.find((comment) =>
-    comment.body.includes(marker) || legacyPrefixes.some((prefix) => comment.body.startsWith(prefix))
-  );
-  if (existing !== undefined) {
-    if (existing.body === body) {
-      return { id: existing.id, htmlUrl: existing.htmlUrl, action: "unchanged" };
+  const matches = findMarkedComments(comments, marker, legacyPrefixes);
+  if (matches.length > 0) {
+    const canonical = matches[0];
+    let result: GitHubIssueCommentUpsert;
+    if (canonical.body === body) {
+      result = { id: canonical.id, htmlUrl: canonical.htmlUrl, action: "unchanged" };
+    } else {
+      const updated = await updateGitHubIssueComment({
+        owner,
+        repository,
+        commentId: canonical.id,
+        token,
+        body,
+        fetcher
+      });
+      result = { ...updated, action: "updated" };
     }
-    const updated = await updateGitHubIssueComment({
-      owner,
-      repository,
-      commentId: existing.id,
-      token,
-      body,
-      fetcher
-    });
-    return { ...updated, action: "updated" };
+    await deleteDuplicateComments({ owner, repository, token, comments: matches.slice(1), fetcher });
+    return result;
   }
 
   const created = await createGitHubIssueComment({ owner, repository, issueNumber, token, body, fetcher });
+  // Distinct webhook deliveries can pass the initial GET concurrently. Reconcile
+  // after creation so a later invocation removes any comments created by that race.
+  try {
+    const refreshed = findMarkedComments(
+      await listGitHubIssueComments({ owner, repository, issueNumber, token, fetcher }),
+      marker,
+      legacyPrefixes
+    );
+    const canonical = refreshed[0];
+    if (canonical !== undefined && canonical.id !== created.id) {
+      await deleteDuplicateComments({ owner, repository, token, comments: refreshed.filter((comment) => comment.id !== canonical.id), fetcher });
+      return { id: canonical.id, htmlUrl: canonical.htmlUrl, action: "updated" };
+    }
+  } catch {
+    // The comment itself was created successfully; cleanup is best effort.
+  }
   return { ...created, action: "created" };
 }
 
 interface GitHubIssueCommentRecord extends GitHubIssueComment {
   body: string;
+}
+
+function findMarkedComments(comments: GitHubIssueCommentRecord[], marker: string, legacyPrefixes: string[]): GitHubIssueCommentRecord[] {
+  return comments
+    .filter((comment) => comment.body.includes(marker) || legacyPrefixes.some((prefix) => comment.body.startsWith(prefix)))
+    .sort((left, right) => left.id - right.id);
+}
+
+async function deleteDuplicateComments({ owner, repository, token, comments, fetcher }: { owner: string; repository: string; token: string; comments: GitHubIssueCommentRecord[]; fetcher: typeof fetch }): Promise<void> {
+  for (const comment of comments) {
+    try {
+      await callGitHubRequest({
+        path: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/issues/comments/${comment.id}`,
+        token,
+        method: "DELETE",
+        operation: "duplicate issue comment delete",
+        fetcher
+      });
+    } catch {
+      // Duplicate cleanup must not turn an otherwise successful review into a failure.
+    }
+  }
 }
 
 async function listGitHubIssueComments({
@@ -295,7 +336,7 @@ async function callGitHubRequest({
 }: {
   path: string;
   token: string;
-  method: "GET" | "PATCH";
+  method: "GET" | "PATCH" | "DELETE";
   body?: Record<string, unknown>;
   operation: string;
   fetcher: typeof fetch;
@@ -326,6 +367,7 @@ async function callGitHubRequest({
       response.headers.get("x-github-request-id")
     );
   }
+  if (response.status === 204) return null;
   if (payload === null) {
     throw new GitHubApiError(
       "GitHub " + operation + " response was malformed",
