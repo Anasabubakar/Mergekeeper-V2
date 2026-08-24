@@ -7,6 +7,7 @@ import {
   listMaintainerAgentMemory,
   listRecentPullRequestStates,
   listTelegramConversationMessages,
+  isTelegramBatchCancelled,
   upsertAgentMemory,
   upsertIssueAssignment,
   upsertIssueControl,
@@ -415,6 +416,8 @@ async function applyActions({
       summaries.push(summary);
     } else if (action.kind === "merge_batch" || action.kind === "merge_all_open") {
       const results: string[] = [];
+      const batchStartedAt = new Date();
+      let stoppedByMaintainer = false;
       let pullRequestNumbers = action.kind === "merge_batch" ? action.pullRequestNumbers : [];
       let openPullRequestLimitNote: string | null = null;
       if (action.kind === "merge_all_open") {
@@ -439,6 +442,10 @@ async function applyActions({
         }
       }
       for (const pullRequestNumber of pullRequestNumbers) {
+        if (await isTelegramBatchCancelled(database, maintainerId, batchStartedAt)) {
+          stoppedByMaintainer = true;
+          break;
+        }
         try {
           const storedEvent = await findPullRequestEventByNumber(database, maintainerId, repository.id, pullRequestNumber);
           const itemReviewOverride = action.reviewOverride === true || shouldOverrideDependencyBotMissingIssue(storedEvent, action.mergeMethod);
@@ -483,6 +490,13 @@ async function applyActions({
             }
           }
 
+          if (await isTelegramBatchCancelled(database, maintainerId, batchStartedAt)) {
+            const stoppedEvent = await findPullRequestEventByNumber(database, maintainerId, repository.id, pullRequestNumber);
+            results.push(formatTelegramPrResult({ repository: repository.full_name, pullRequestNumber, status: stoppedEvent?.status ?? "needs_maintainer_decision", reviewSummary: stoppedEvent?.review_summary, action: "Batch stopped by the maintainer after this review; no merge was attempted." }));
+            stoppedByMaintainer = true;
+            break;
+          }
+
           if (reviewFailure !== null) {
             const failedEvent = await findPullRequestEventByNumber(database, maintainerId, repository.id, pullRequestNumber);
             results.push(formatTelegramPrResult({ repository: repository.full_name, pullRequestNumber, status: failedEvent?.status ?? "review_failed", reviewSummary: failedEvent?.review_summary ?? reviewFailure, action: "Merge skipped for this PR." }));
@@ -513,7 +527,8 @@ async function applyActions({
         }
       }
       const batchBody = results.length === 0 ? "No open pull requests were found." : results.join("\n\n");
-      summaries.push(`Batch merge results \u2014 ${repository.full_name}\n\n${batchBody}${openPullRequestLimitNote === null ? "" : `\n\n${openPullRequestLimitNote}`}`);
+      const stoppedNote = stoppedByMaintainer ? "\n\nBatch stopped by maintainer request." : "";
+      summaries.push(`Batch merge results \u2014 ${repository.full_name}\n\n${batchBody}${stoppedNote}${openPullRequestLimitNote === null ? "" : `\n\n${openPullRequestLimitNote}`}`);
     } else {
       const storedEvent = action.kind === "merge"
         ? await findPullRequestEventByNumber(database, maintainerId, repository.id, action.pullRequestNumber)

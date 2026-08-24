@@ -147,6 +147,78 @@ export interface TelegramConversationRow {
   created_at: string;
 }
 
+export async function claimTelegramUpdate(
+  database: D1Database,
+  updateId: number,
+  now = new Date()
+): Promise<boolean> {
+  if (!Number.isSafeInteger(updateId) || updateId < 0) {
+    throw new TypeError("Telegram update ID must be a non-negative integer");
+  }
+  if (!Number.isFinite(now.getTime())) {
+    throw new TypeError("Telegram update timestamp must be valid");
+  }
+
+  const result = await database
+    .prepare(
+      `INSERT OR IGNORE INTO telegram_updates (update_id, received_at)
+       VALUES (?, ?)`
+    )
+    .bind(updateId, now.toISOString())
+    .run();
+  if (result.meta.changes === 1) {
+    const expiresBefore = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    await database
+      .prepare(`DELETE FROM telegram_updates WHERE received_at < ?`)
+      .bind(expiresBefore)
+      .run();
+  }
+  return result.meta.changes === 1;
+}
+
+export async function cancelTelegramBatch(
+  database: D1Database,
+  maintainerId: number,
+  now = new Date()
+): Promise<void> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  if (!Number.isFinite(now.getTime())) {
+    throw new TypeError("Telegram batch cancellation timestamp must be valid");
+  }
+  await database
+    .prepare(
+      `INSERT INTO telegram_batch_controls (maintainer_id, cancel_after_ms, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT (maintainer_id) DO UPDATE SET
+         cancel_after_ms = excluded.cancel_after_ms,
+         updated_at = excluded.updated_at`
+    )
+    .bind(maintainerId, now.getTime(), now.toISOString())
+    .run();
+}
+
+export async function isTelegramBatchCancelled(
+  database: D1Database,
+  maintainerId: number,
+  batchStartedAt: Date
+): Promise<boolean> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  if (!Number.isFinite(batchStartedAt.getTime())) {
+    throw new TypeError("Telegram batch start timestamp must be valid");
+  }
+  const row = await database
+    .prepare(
+      `SELECT cancel_after_ms
+       FROM telegram_batch_controls
+       WHERE maintainer_id = ?`
+    )
+    .bind(maintainerId)
+    .first<{ cancel_after_ms: number }>();
+  return row !== null
+    && Number.isSafeInteger(row.cancel_after_ms)
+    && row.cancel_after_ms >= batchStartedAt.getTime();
+}
+
 export interface RecentPullRequestState extends PullRequestEventRow {
   repository_full_name: string;
 }

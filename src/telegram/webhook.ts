@@ -18,6 +18,8 @@ import {
   upsertIssueControl,
   upsertPullRequestHold,
   upsertIssueAssignment,
+  claimTelegramUpdate,
+  cancelTelegramBatch,
   type RepositoryRow
 } from "../db/operations.ts";
 import {
@@ -129,6 +131,15 @@ export async function handleTelegramWebhook(
     })
   );
 
+  // Telegram retries a webhook when processing takes too long. Claim the
+  // update before doing any work so a retry cannot start a second review job.
+  if (dependencies.waitUntil !== undefined && metadata.updateId !== null) {
+    const claimed = await claimTelegramUpdate(env.DB, metadata.updateId, dependencies.now ?? new Date());
+    if (!claimed) {
+      return jsonResponse({ accepted: true, ignored: "duplicate_update" }, 200);
+    }
+  }
+
   const isGroupChat = metadata.chatType === "group" || metadata.chatType === "supergroup";
   const groupMaintainer = isGroupChat && metadata.senderId !== null
     ? await findMaintainerByTelegramUserId(env.DB, metadata.senderId)
@@ -215,6 +226,17 @@ export async function handleTelegramWebhook(
         username: env.TELEGRAM_BOT_USERNAME,
         chatId: metadata.chatId
       });
+    }
+
+    if (metadata.text !== null && isStopBatchRequest(metadata.text)) {
+      await cancelTelegramBatch(env.DB, maintainer.id, now);
+      await sendTelegramMessage({
+        token: env.TELEGRAM_BOT_TOKEN,
+        chatId: metadata.chatId,
+        text: "Stopping the active batch. The PR currently being reviewed may finish, but no additional PRs will be started.",
+        fetcher: dependencies.telegramFetcher
+      });
+      return jsonResponse({ accepted: true, handled: "batch_stop_requested" }, 202);
     }
 
     if (metadata.callbackQueryId !== null) {
@@ -554,21 +576,26 @@ export async function handleTelegramWebhook(
     }
 
     if (command === null && metadata.text !== null) {
-      const handled = await handleConversationalTelegramMessage({
-        database: env.DB,
-        maintainerId: maintainer.id,
-        encryptionKey: env.AI_CONFIG_ENCRYPTION_KEY,
-        text: metadata.text,
-        contextText: metadata.replyToText,
-        aiFetcher: dependencies.aiFetcher,
-        chatId: metadata.chatId,
-        token: env.TELEGRAM_BOT_TOKEN,
-        githubAppId: env.GITHUB_APP_ID,
-        githubPrivateKey: env.GITHUB_APP_PRIVATE_KEY,
-        githubWebhookSecret: env.GITHUB_WEBHOOK_SECRET,
-        githubFetcher: dependencies.githubFetcher,
-        fetcher: dependencies.telegramFetcher
-      });
+      const processConversation = () => handleConversationalTelegramMessage({
+          database: env.DB,
+          maintainerId: maintainer.id,
+          encryptionKey: env.AI_CONFIG_ENCRYPTION_KEY,
+          text: metadata.text as string,
+          contextText: metadata.replyToText,
+          aiFetcher: dependencies.aiFetcher,
+          chatId: metadata.chatId as number,
+          token: env.TELEGRAM_BOT_TOKEN,
+          githubAppId: env.GITHUB_APP_ID,
+          githubPrivateKey: env.GITHUB_APP_PRIVATE_KEY,
+          githubWebhookSecret: env.GITHUB_WEBHOOK_SECRET,
+          githubFetcher: dependencies.githubFetcher,
+          fetcher: dependencies.telegramFetcher
+        });
+      if (dependencies.waitUntil !== undefined) {
+        dependencies.waitUntil(processConversation().then(() => undefined));
+        return jsonResponse({ accepted: true, handled: "conversation_queued" }, 202);
+      }
+      const handled = await processConversation();
       return jsonResponse({ accepted: true, handled }, 202);
     }
 
@@ -1069,6 +1096,16 @@ function parseCommand(text: string | null): TelegramCommand | null {
     name: match[1].toLowerCase(),
     argument: match[2]?.trim() || null
   };
+}
+
+function isStopBatchRequest(text: string): boolean {
+  const normalized = text
+    .trim()
+    .toLowerCase()
+    .replace(/[’']/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/[.!]+$/g, "");
+  return /^(?:alright )?(?:thats enough|that is enough|enough|stop|stop now|you can stop|you can stop now|cancel(?: the)? batch|stop (?:the )?(?:batch|rev\w*|processing)(?:\s+(?:the\s+)?(?:prs?|pull requests?))?(?:\s+(?:in|on)\s+[a-z0-9 ._/-]+)?(?: now)?)$/.test(normalized);
 }
 
 function hasValidSecret(actual: string | null, expected: string): boolean {

@@ -190,6 +190,72 @@ test("lets an authorized maintainer use commands in a group", async () => {
   assert.deepEqual(await response.json(), { accepted: true, handled: "status" });
 });
 
+test("claims a Telegram update once when production waitUntil handling is enabled", async () => {
+  const database = createDatabase({
+    firstResults: [rootMaintainer],
+    runResults: [result({ changes: 1 }), result({ changes: 1 }), result({ changes: 0 })]
+  });
+  const first = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "/status", { updateId: 9911 })),
+    { ...env, DB: database },
+    { waitUntil: () => undefined, telegramFetcher: createTelegramFetcher([]) }
+  );
+  assert.equal(first.status, 202);
+
+  const duplicate = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "/status", { updateId: 9911 })),
+    { ...env, DB: database },
+    { waitUntil: () => undefined, telegramFetcher: createTelegramFetcher([]) }
+  );
+  assert.equal(duplicate.status, 200);
+  assert.deepEqual(await duplicate.json(), { accepted: true, ignored: "duplicate_update" });
+});
+
+test("acknowledges a private conversation before background processing finishes", async () => {
+  const waits = [];
+  const messages = [];
+  const database = createDatabase({
+    firstResults: [rootMaintainer, null],
+    runResults: [result({ changes: 1 }), result({ changes: 1 })]
+  });
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "hello", { updateId: 9912 })),
+    { ...env, DB: database },
+    { waitUntil: (promise) => waits.push(promise), telegramFetcher: createTelegramFetcher(messages) }
+  );
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { accepted: true, handled: "conversation_queued" });
+  assert.equal(waits.length, 1);
+  await Promise.all(waits);
+  assert.match(messages.at(-1).text, /AI provider is not configured/);
+});
+
+test("records a maintainer stop request without calling the conversation model", async () => {
+  const messages = [];
+  const database = createDatabase({ firstResults: [rootMaintainer] });
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "alright thats enough")),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages), now: new Date("2026-08-24T20:15:00.000Z") }
+  );
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { accepted: true, handled: "batch_stop_requested" });
+  assert.match(messages[0].text, /Stopping the active batch/);
+  assert.equal(database.statements.some((statement) => statement.sql.includes("telegram_batch_controls")), true);
+});
+
+test("understands a typoed repository-qualified stop request", async () => {
+  const messages = [];
+  const database = createDatabase({ firstResults: [rootMaintainer] });
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "stop reviiwing the pr in trustrove contract")),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { accepted: true, handled: "batch_stop_requested" });
+});
+
 test("lets the root maintainer create a single-use invite link", async () => {
   const database = createDatabase({ firstResults: [rootMaintainer] });
   const messages = [];
@@ -1043,10 +1109,10 @@ test("rejects oversized Telegram updates", async () => {
 function createUpdate(
   senderId,
   text,
-  { chatId = senderId, chatType = "private", messageId = 42 } = {}
+  { chatId = senderId, chatType = "private", messageId = 42, updateId = 9001 } = {}
 ) {
   return JSON.stringify({
-    update_id: 9001,
+    update_id: updateId,
     message: {
       message_id: messageId,
       chat: { id: chatId, type: chatType },
@@ -1097,7 +1163,7 @@ function createTelegramFetcher(messages) {
   };
 }
 
-function createDatabase({ firstResults = [], allResults = [], batchResults = [] } = {}) {
+function createDatabase({ firstResults = [], allResults = [], batchResults = [], runResults = [] } = {}) {
   const database = {
     statements: [],
     prepare(sql) {
@@ -1112,7 +1178,7 @@ function createDatabase({ firstResults = [], allResults = [], batchResults = [] 
           return firstResults.shift() ?? null;
         },
         async run() {
-          return result({ changes: 1, lastRowId: 1 });
+          return runResults.shift() ?? result({ changes: 1, lastRowId: 1 });
         },
         async all() {
           return allResults.shift() ?? result();
