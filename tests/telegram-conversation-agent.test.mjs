@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { handleConversationalTelegramMessage } from "../src/telegram/conversation-agent.ts";
+import { handleConversationalTelegramMessage, hasExplicitReviewOverride, parseDeterministicBatchCommand, shouldOverrideDependencyBotMissingIssue } from "../src/telegram/conversation-agent.ts";
 import { encryptProviderApiKey } from "../src/ai/provider-credentials.ts";
 
 const provider = {
@@ -517,6 +517,42 @@ test("passes a replied-to Telegram PR notification into the agent context", asyn
   const providerPayload = JSON.stringify(providerBody);
   assert.equal(providerPayload.includes("replyContext"), true);
   assert.equal(providerPayload.includes("PR: #73"), true);
+});
+
+test("inherits a confirmed review override from the immediately preceding Telegram question", () => {
+  const question = "Since these Dependabot PRs have no linked issue, would you like me to bypass the review requirement and merge them anyway?";
+  assert.equal(hasExplicitReviewOverride("Yes", question), true);
+
+  const repositories = [{
+    owner: "TrusTrove",
+    name: "TrusTrove-contract",
+    full_name: "TrusTrove/TrusTrove-contract"
+  }];
+  const action = parseDeterministicBatchCommand(
+    "Yes",
+    "Squash PRs 535 through 538 on TrusTrove/TrusTrove-contract\n" + question,
+    repositories,
+    true
+  );
+  assert.deepEqual(action?.actions, [{
+    kind: "merge_batch",
+    repository: "TrusTrove/TrusTrove-contract",
+    pullRequestNumbers: [535, 536, 537, 538],
+    reviewOverride: true,
+    mergeMethod: "squash"
+  }]);
+});
+
+test("does not treat an affirmative reply as an override without an override question", () => {
+  assert.equal(hasExplicitReviewOverride("Yes", "Would you like me to review PR #535?"), false);
+});
+
+test("an explicit squash overrides only missing-issue dependency-bot PRs", () => {
+  assert.equal(shouldOverrideDependencyBotMissingIssue({ opener_handle: "dependabot[bot]", status: "missing_linked_issue" }, "squash"), true);
+  assert.equal(shouldOverrideDependencyBotMissingIssue({ opener_handle: "renovate[bot]", status: "missing_linked_issue" }, "squash"), true);
+  assert.equal(shouldOverrideDependencyBotMissingIssue({ opener_handle: "contributor", status: "missing_linked_issue" }, "squash"), false);
+  assert.equal(shouldOverrideDependencyBotMissingIssue({ opener_handle: "dependabot[bot]", status: "needs_changes" }, "squash"), false);
+  assert.equal(shouldOverrideDependencyBotMissingIssue({ opener_handle: "dependabot[bot]", status: "missing_linked_issue" }, "merge"), false);
 });
 
 function providerRow() {

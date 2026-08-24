@@ -129,12 +129,20 @@ export async function handleConversationalTelegramMessage({
   }, TYPING_HEARTBEAT_MS);
 
   try {
-    const deterministicRepositories = /\bmerge\b/i.test(text) && /\brev(?:iew|ew|eiw)\w*\b/i.test(text) && /\b(?:pr|pull\s+request)\b/i.test(text) && /\d+/.test(text)
+    const affirmativeReply = /^\s*(?:yes|yeah|yep|y|ok|okay|confirm(?:ed)?|go ahead|proceed|do it)\s*[.!]*$/i.test(text);
+    const commandContext = affirmativeReply
+      ? (await listTelegramConversationMessages(database, maintainerId, CONVERSATION_HISTORY_LIMIT)).map((message) => message.content).join("\n") + "\n" + (contextText ?? "")
+      : contextText;
+    const deterministicRepositories = /\b(?:merge|squash)\b/i.test(text) && /\b(?:pr|pull\s+request)\b/i.test(text) && /\d+/.test(text)
       ? await listActiveRepositories(database, maintainerId)
       : [];
-    const deterministicAction = parseDeterministicReviewMergeCommand(text, contextText, deterministicRepositories)
-      ?? parseDeterministicBatchCommand(text, contextText, deterministicRepositories);
-    const result = deterministicAction ?? await runConversationAgent(database, maintainerId, provider, aiFetcher ?? fetcher, hasExplicitReviewOverride(text), contextText);
+    const reviewOverrideConfirmed = hasExplicitReviewOverride(text, contextText);
+    const commandRepositories = affirmativeReply && reviewOverrideConfirmed
+      ? await listActiveRepositories(database, maintainerId)
+      : deterministicRepositories;
+    const deterministicAction = parseDeterministicReviewMergeCommand(text, commandContext, commandRepositories)
+      ?? parseDeterministicBatchCommand(text, commandContext, commandRepositories, reviewOverrideConfirmed);
+    const result = deterministicAction ?? await runConversationAgent(database, maintainerId, provider, aiFetcher ?? fetcher, reviewOverrideConfirmed, contextText);
     const actionSummary = await applyActions({
       database,
       maintainerId,
@@ -149,7 +157,12 @@ export async function handleConversationalTelegramMessage({
       githubFetcher,
       telegramFetcher: fetcher
     });
-    const reply = actionSummary.length === 0 ? result.reply : `${result.reply}\n\n${actionSummary.join("\n")}`;
+    const actionReply = result.actions.some((action) => action.kind === "merge" || action.kind === "merge_batch")
+      ? result.actions.some((action) => action.kind === "merge_batch")
+        ? "I’ll process the requested pull requests sequentially and report each GitHub result below."
+        : "I’ll attempt the requested merge and report the GitHub result below."
+      : result.reply;
+    const reply = actionSummary.length === 0 ? actionReply : `${actionReply}\n\n${actionSummary.join("\n")}`;
     await addTelegramConversationMessage(database, maintainerId, "assistant", reply);
     await sendTelegramMessage({ token, chatId, text: reply, fetcher });
     return "conversation_replied";
@@ -226,12 +239,13 @@ async function runConversationAgent(
     "If the maintainer replies to a Telegram PR notification, use replyContext to resolve that repository and PR instead of asking for identifiers again.",
     "For requests such as all Dependabot PRs in a repository, match recentPullRequests by repository and opener and use those PR numbers, up to 20.",
     "If required context is still ambiguous, ask a clarifying question and return no actions.",
+    "A short affirmative reply such as 'yes' or 'go ahead' confirms the immediately preceding MergeKeeper question when that question explicitly asks whether to bypass review/CI or merge anyway. In that case, carry out the pending merge action with reviewOverride:true and use the repository, PRs, and merge method from the recent conversation.",
     "Merge, close, and comment actions are allowed only when the maintainer clearly requests them and supplies an unambiguous repository and PR.",
     'Reply naturally in plain text for ordinary conversation. When an explicit action is requested, you may instead return raw JSON without Markdown fences: {"reply":string,"actions":array}.',
     'Allowed actions: scope {kind,repository,issueNumber,note}; prioritize {kind,repository,issueNumber}; hold/release_hold/status/merge/close/review {kind,repository,pullRequestNumber,mergeAfter?,reviewOverride?,mergeMethod?}; merge_batch {kind,repository,pullRequestNumbers,mergeMethod?,reviewOverride?}; comment {kind,repository,pullRequestNumber,body}; assign {kind,repository,issueNumber,assigneeHandle}; configure_repository {kind,repository,mergePermission?,mergeMethod?,reviewStrictness?,customGuidance?}. For merge, review, or merge_batch, set reviewOverride:true only when the maintainer explicitly says to merge without, bypass, skip, override review, merge anyway, ignore CI, bypass CI, or skip CI; never infer this from context. Set mergeAfter:true only when the maintainer asks to review and merge. Use mergeMethod:"squash" when the maintainer asks to squash. Keep batch ranges to at most 20 PRs.',
     "For configure_repository, include only the settings the maintainer explicitly asks to change. Use customGuidance:null only when the maintainer explicitly asks to clear guidance.",
     "Never infer destructive intent. Questions about a PR return no merge or close action.",
-    "Actions are applied only after strict validation."
+    "Actions are applied only after strict validation. Never claim that a merge already succeeded before GitHub returns a successful merge result."
   ].join("\n");
   const responseFormat = provider.responseFormat ?? "openai_chat";
   const endpoint = responseFormat === "anthropic_messages"
@@ -399,8 +413,10 @@ async function applyActions({
       const results: string[] = [];
       for (const pullRequestNumber of action.pullRequestNumbers) {
         try {
+          const storedEvent = await findPullRequestEventByNumber(database, maintainerId, repository.id, pullRequestNumber);
+          const itemReviewOverride = action.reviewOverride === true || shouldOverrideDependencyBotMissingIssue(storedEvent, action.mergeMethod);
           let reviewFailure: string | null = null;
-          if (action.reviewOverride !== true) {
+          if (!itemReviewOverride) {
             try {
               await reviewPullRequestOnDemand({
                 env: {
@@ -451,7 +467,7 @@ async function applyActions({
               kind: "merge",
               repository: repository.full_name,
               pullRequestNumber,
-              ...(action.reviewOverride === true ? { reviewOverride: true } : {}),
+              ...(itemReviewOverride ? { reviewOverride: true } : {}),
               ...(action.mergeMethod === undefined ? {} : { mergeMethod: action.mergeMethod })
             },
             database,
@@ -471,6 +487,12 @@ async function applyActions({
       }
       summaries.push(`Batch merge results \u2014 ${repository.full_name}\n\n${results.join("\n\n")}`);
     } else {
+      const storedEvent = action.kind === "merge"
+        ? await findPullRequestEventByNumber(database, maintainerId, repository.id, action.pullRequestNumber)
+        : null;
+      const mergeReviewOverride = action.kind === "merge"
+        ? action.reviewOverride === true || shouldOverrideDependencyBotMissingIssue(storedEvent, action.mergeMethod)
+        : false;
       const result = await executePullRequestAction({
         command: action.kind === "comment"
           ? { kind: "comment", repository: repository.full_name, pullRequestNumber: action.pullRequestNumber, body: action.body }
@@ -478,7 +500,7 @@ async function applyActions({
               kind: action.kind,
               repository: repository.full_name,
               pullRequestNumber: action.pullRequestNumber,
-              ...(action.kind === "merge" && action.reviewOverride === true ? { reviewOverride: true } : {}),
+              ...(action.kind === "merge" && mergeReviewOverride ? { reviewOverride: true } : {}),
               ...(action.kind === "merge" && action.mergeMethod !== undefined ? { mergeMethod: action.mergeMethod } : {})
             },
         database,
@@ -610,21 +632,35 @@ function validateAction(value: unknown, allowReviewOverride = false): Conversati
 
 function positive(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value > 0; }
 
-function hasExplicitReviewOverride(value: string): boolean {
-  return /\b(?:without|bypass(?:ing)?|skip(?:ping)?)\b[\s\S]{0,40}\breview\b/i.test(value)
+export function hasExplicitReviewOverride(value: string, contextText?: string | null): boolean {
+  const direct = /\b(?:without|bypass(?:ing)?|skip(?:ping)?)\b[\s\S]{0,40}\breview\b/i.test(value)
     || /\breview\b[\s\S]{0,40}\b(?:without|bypass(?:ing)?|skip(?:ping)?)\b/i.test(value)
     || /\b(?:merge|review)\s+override\b/i.test(value)
     || /\bmerge\b[\s\S]{0,30}\banyway\b/i.test(value)
     || /\b(?:ignore|bypass|skip)\b[\s\S]{0,30}\b(?:ci|vercel)\b/i.test(value)
     || /\b(?:despite|regardless of)\b[\s\S]{0,30}\b(?:ci|vercel)\b/i.test(value);
+  if (direct) return true;
+  const affirmative = /^\s*(?:yes|yeah|yep|y|ok|okay|confirm(?:ed)?|go ahead|proceed|do it)\s*[.!]*$/i.test(value);
+  if (!affirmative || contextText === undefined || contextText === null) return false;
+  return /\b(?:bypass|override|skip|ignore)\b[\s\S]{0,100}\b(?:review|ci|linked issue)\b/i.test(contextText)
+    || /\b(?:review|ci|linked issue)\b[\s\S]{0,100}\b(?:bypass|override|skip|ignore)\b/i.test(contextText);
 }
 
-function parseDeterministicBatchCommand(text: string, contextText?: string | null, repositories: Awaited<ReturnType<typeof listActiveRepositories>> = []): ConversationResult | null {
+export function shouldOverrideDependencyBotMissingIssue(
+  event: { opener_handle?: string | null; status?: string | null } | null,
+  mergeMethod?: "squash" | "merge"
+): boolean {
+  if (mergeMethod !== "squash" || event?.status !== "missing_linked_issue") return false;
+  return /^(?:dependabot|renovate)(?:\[bot\])?$/i.test(event.opener_handle?.trim() ?? "");
+}
+
+export function parseDeterministicBatchCommand(text: string, contextText?: string | null, repositories: Awaited<ReturnType<typeof listActiveRepositories>> = [], reviewOverride = false): ConversationResult | null {
   const combined = [contextText ?? "", text].join("\n");
-  if (!/\bmerge\b/i.test(text) || !/\bone\s+by\s+one\b/i.test(text)) return null;
+  const affirmative = /^(?:yes|yeah|yep|y|ok|okay|confirm(?:ed)?|go ahead|proceed|do it)[.!]*$/i.test(text.trim());
+  if (!/\b(?:merge|squash)\b/i.test(text) && !(affirmative && reviewOverride)) return null;
 
   const repository = resolveDeterministicRepository(combined, repositories);
-  const range = combined.match(/(?:prs?|pull\s+requests?)\s*#?(\d+)\s*(?:to|-)\s*#?(\d+)/i);
+  const range = combined.match(/(?:prs?|pull\s+requests?)\s*#?(\d+)\s*(?:to|through|-)\s*#?(\d+)/i);
   if (repository === undefined || range === null) return null;
 
   const first = Number.parseInt(range[1], 10);
@@ -645,8 +681,8 @@ function parseDeterministicBatchCommand(text: string, contextText?: string | nul
   if (pullRequestNumbers.length === 0) return null;
 
   return {
-    reply: `I’ll review and merge ${repository} PRs ${pullRequestNumbers.map((number) => "#" + number).join(", ")} sequentially${excluded.size === 0 ? "." : `, skipping ${[...excluded].map((number) => "#" + number).join(", ")}.`}`,
-    actions: [{ kind: "merge_batch", repository, pullRequestNumbers }]
+    reply: `I’ll ${/\bsquash\b/i.test(combined) ? "squash and merge" : "review and merge"} ${repository} PRs ${pullRequestNumbers.map((number) => "#" + number).join(", ")} sequentially${reviewOverride ? " with the confirmed review override" : ""}${excluded.size === 0 ? "." : `, skipping ${[...excluded].map((number) => "#" + number).join(", ")}.`}`,
+    actions: [{ kind: "merge_batch", repository, pullRequestNumbers, ...(reviewOverride ? { reviewOverride: true } : {}), ...(/\bsquash\b/i.test(combined) ? { mergeMethod: "squash" as const } : {}) }]
   };
 }
 
