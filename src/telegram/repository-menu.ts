@@ -40,6 +40,7 @@ export async function sendTelegramHelp({
       "/repo - Repository settings",
       "/status - Connection status",
       "/check [owner/repo] - Check all open PR statuses",
+      "/stop - Stop the active PR batch",
       "/groups - Telegram group review settings",
       "/ai - AI provider settings",
       "/mcp - MCP server settings",

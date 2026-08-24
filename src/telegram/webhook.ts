@@ -1105,7 +1105,7 @@ function isStopBatchRequest(text: string): boolean {
     .replace(/[’']/g, "")
     .replace(/\s+/g, " ")
     .replace(/[.!]+$/g, "");
-  return /^(?:alright )?(?:thats enough|that is enough|enough|stop|stop now|you can stop|you can stop now|cancel(?: the)? batch|stop (?:the )?(?:batch|rev\w*|processing)(?:\s+(?:the\s+)?(?:prs?|pull requests?))?(?:\s+(?:in|on)\s+[a-z0-9 ._/-]+)?(?: now)?)$/.test(normalized);
+  return /^(?:\/stop(?:@[a-z0-9_]{1,32})?|(?:alright )?(?:thats enough|that is enough|enough|stop|stop now|you can stop|you can stop now|cancel(?: the)? batch|stop (?:the )?(?:batch|rev\w*|processing)(?:\s+(?:the\s+)?(?:prs?|pull requests?))?(?:\s+(?:in|on)\s+[a-z0-9 ._/-]+)?(?: now)?))$/.test(normalized);
 }
 
 function hasValidSecret(actual: string | null, expected: string): boolean {

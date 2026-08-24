@@ -256,6 +256,18 @@ test("understands a typoed repository-qualified stop request", async () => {
   assert.deepEqual(await response.json(), { accepted: true, handled: "batch_stop_requested" });
 });
 
+test("supports the explicit /stop command", async () => {
+  const messages = [];
+  const database = createDatabase({ firstResults: [rootMaintainer] });
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "/stop@MergeKeeperBot")),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { accepted: true, handled: "batch_stop_requested" });
+});
+
 test("lets the root maintainer create a single-use invite link", async () => {
   const database = createDatabase({ firstResults: [rootMaintainer] });
   const messages = [];
