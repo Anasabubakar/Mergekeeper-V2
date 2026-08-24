@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { handleConversationalTelegramMessage, hasExplicitReviewOverride, parseDeterministicBatchCommand, shouldOverrideDependencyBotMissingIssue } from "../src/telegram/conversation-agent.ts";
+import { handleConversationalTelegramMessage, hasExplicitReviewOverride, parseDeterministicAllOpenCommand, parseDeterministicBatchCommand, shouldOverrideDependencyBotMissingIssue } from "../src/telegram/conversation-agent.ts";
 import { encryptProviderApiKey } from "../src/ai/provider-credentials.ts";
 
 const provider = {
@@ -545,6 +545,43 @@ test("inherits a confirmed review override from the immediately preceding Telegr
 
 test("does not treat an affirmative reply as an override without an override question", () => {
   assert.equal(hasExplicitReviewOverride("Yes", "Would you like me to review PR #535?"), false);
+});
+
+test("confirms a pending review-and-merge-all request without granting an override", () => {
+  const repositories = [{
+    owner: "TrusTrove",
+    name: "TrusTrove-contract",
+    full_name: "TrusTrove/TrusTrove-contract"
+  }];
+  const question = "I can review and merge the open pull requests in TrusTrove/TrusTrove-contract. Would you like me to proceed with reviewing and merging the eligible ones?";
+  const action = parseDeterministicAllOpenCommand(
+    "yes",
+    question,
+    repositories
+  );
+
+  assert.deepEqual(action?.actions, [{
+    kind: "merge_all_open",
+    repository: "TrusTrove/TrusTrove-contract"
+  }]);
+});
+
+test("parses a direct review-and-merge-all request without calling the model", () => {
+  const repositories = [{
+    owner: "TrusTrove",
+    name: "TrusTrove-contract",
+    full_name: "TrusTrove/TrusTrove-contract"
+  }];
+  const action = parseDeterministicAllOpenCommand(
+    "reveiw and merge all the pr in trustrove contract",
+    null,
+    repositories
+  );
+
+  assert.deepEqual(action?.actions, [{
+    kind: "merge_all_open",
+    repository: "TrusTrove/TrusTrove-contract"
+  }]);
 });
 
 test("an explicit squash overrides only missing-issue dependency-bot PRs", () => {

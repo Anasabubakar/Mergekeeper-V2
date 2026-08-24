@@ -17,6 +17,8 @@ import { loadAiProviderConfig, type AiProviderConfig } from "../db/ai-provider.t
 import { sendTelegramMessage, sendTelegramTypingAction } from "./bot-api.ts";
 import { executePullRequestAction } from "./pull-request-action.ts";
 import { reviewPullRequestOnDemand } from "../github/webhook.ts";
+import { createGitHubInstallationToken } from "../github/app-auth.ts";
+import { listGitHubOpenPullRequests } from "../github/pull-request-client.ts";
 import { extractProviderText } from "../ai/provider-response.ts";
 import { formatTelegramPrResult } from "../messages/templates.ts";
 
@@ -52,6 +54,7 @@ type ConversationAction =
   | { kind: "status"; repository: string; pullRequestNumber: number }
   | { kind: "review"; repository: string; pullRequestNumber: number; mergeAfter?: boolean; reviewOverride?: boolean; mergeMethod?: "squash" | "merge" }
   | { kind: "merge_batch"; repository: string; pullRequestNumbers: number[]; reviewOverride?: boolean; mergeMethod?: "squash" | "merge" }
+  | { kind: "merge_all_open"; repository: string; reviewOverride?: boolean; mergeMethod?: "squash" | "merge" }
   | { kind: "assign"; repository: string; issueNumber: number; assigneeHandle: string }
   | {
       kind: "configure_repository";
@@ -133,14 +136,15 @@ export async function handleConversationalTelegramMessage({
     const commandContext = affirmativeReply
       ? (await listTelegramConversationMessages(database, maintainerId, CONVERSATION_HISTORY_LIMIT)).map((message) => message.content).join("\n") + "\n" + (contextText ?? "")
       : contextText;
-    const deterministicRepositories = /\b(?:merge|squash)\b/i.test(text) && /\b(?:pr|pull\s+request)\b/i.test(text) && /\d+/.test(text)
+    const deterministicRepositories = /\b(?:merge|squash)\b/i.test(text) && /\b(?:prs?|pull\s+requests?)\b/i.test(text)
       ? await listActiveRepositories(database, maintainerId)
       : [];
     const reviewOverrideConfirmed = hasExplicitReviewOverride(text, contextText);
-    const commandRepositories = affirmativeReply && reviewOverrideConfirmed
+    const commandRepositories = affirmativeReply
       ? await listActiveRepositories(database, maintainerId)
       : deterministicRepositories;
-    const deterministicAction = parseDeterministicReviewMergeCommand(text, commandContext, commandRepositories)
+    const deterministicAction = parseDeterministicAllOpenCommand(text, commandContext, commandRepositories, reviewOverrideConfirmed)
+      ?? parseDeterministicReviewMergeCommand(text, commandContext, commandRepositories)
       ?? parseDeterministicBatchCommand(text, commandContext, commandRepositories, reviewOverrideConfirmed);
     const result = deterministicAction ?? await runConversationAgent(database, maintainerId, provider, aiFetcher ?? fetcher, reviewOverrideConfirmed, contextText);
     const actionSummary = await applyActions({
@@ -157,8 +161,8 @@ export async function handleConversationalTelegramMessage({
       githubFetcher,
       telegramFetcher: fetcher
     });
-    const actionReply = result.actions.some((action) => action.kind === "merge" || action.kind === "merge_batch")
-      ? result.actions.some((action) => action.kind === "merge_batch")
+    const actionReply = result.actions.some((action) => action.kind === "merge" || action.kind === "merge_batch" || action.kind === "merge_all_open")
+      ? result.actions.some((action) => action.kind === "merge_batch" || action.kind === "merge_all_open")
         ? "I’ll process the requested pull requests sequentially and report each GitHub result below."
         : "I’ll attempt the requested merge and report the GitHub result below."
       : result.reply;
@@ -409,9 +413,32 @@ async function applyActions({
         sourceRef: `repository_config:${repository.full_name}:${Date.now()}`
       });
       summaries.push(summary);
-    } else if (action.kind === "merge_batch") {
+    } else if (action.kind === "merge_batch" || action.kind === "merge_all_open") {
       const results: string[] = [];
-      for (const pullRequestNumber of action.pullRequestNumbers) {
+      let pullRequestNumbers = action.kind === "merge_batch" ? action.pullRequestNumbers : [];
+      let openPullRequestLimitNote: string | null = null;
+      if (action.kind === "merge_all_open") {
+        const installationToken = await createGitHubInstallationToken({
+          appId: githubAppId,
+          installationId: repository.github_installation_id,
+          privateKey: githubPrivateKey,
+          fetcher: githubFetcher
+        });
+        const openPullRequests = await listGitHubOpenPullRequests({
+          owner: repository.owner,
+          repository: repository.name,
+          token: installationToken.token,
+          fetcher: githubFetcher
+        });
+        pullRequestNumbers = openPullRequests
+          .map((pullRequest) => pullRequest.number)
+          .sort((left, right) => left - right)
+          .slice(0, 20);
+        if (openPullRequests.length > pullRequestNumbers.length) {
+          openPullRequestLimitNote = `Only the first ${pullRequestNumbers.length} of ${openPullRequests.length} open PRs were processed in this run. Send the command again for the remainder.`;
+        }
+      }
+      for (const pullRequestNumber of pullRequestNumbers) {
         try {
           const storedEvent = await findPullRequestEventByNumber(database, maintainerId, repository.id, pullRequestNumber);
           const itemReviewOverride = action.reviewOverride === true || shouldOverrideDependencyBotMissingIssue(storedEvent, action.mergeMethod);
@@ -485,7 +512,8 @@ async function applyActions({
           results.push(formatTelegramPrResult({ repository: repository.full_name, pullRequestNumber, status: "review_failed", action: `Batch item failed - ${error instanceof Error ? error.message : "unknown error"}. Review the PR comment for next steps.` }));
         }
       }
-      summaries.push(`Batch merge results \u2014 ${repository.full_name}\n\n${results.join("\n\n")}`);
+      const batchBody = results.length === 0 ? "No open pull requests were found." : results.join("\n\n");
+      summaries.push(`Batch merge results \u2014 ${repository.full_name}\n\n${batchBody}${openPullRequestLimitNote === null ? "" : `\n\n${openPullRequestLimitNote}`}`);
     } else {
       const storedEvent = action.kind === "merge"
         ? await findPullRequestEventByNumber(database, maintainerId, repository.id, action.pullRequestNumber)
@@ -686,6 +714,34 @@ export function parseDeterministicBatchCommand(text: string, contextText?: strin
   };
 }
 
+export function parseDeterministicAllOpenCommand(text: string, contextText?: string | null, repositories: Awaited<ReturnType<typeof listActiveRepositories>> = [], reviewOverride = false): ConversationResult | null {
+  const combined = [contextText ?? "", text].join("\n");
+  const affirmative = /^(?:yes|yeah|yep|y|ok|okay|confirm(?:ed)?|go ahead|proceed|do it)[.!]*$/i.test(text.trim());
+  const directRequest = /\b(?:merge|squash)\b/i.test(text)
+    && /(?:\ball\b[\s\S]{0,40}\b(?:prs?|pull\s+requests?)\b|\b(?:prs?|pull\s+requests?)\b[\s\S]{0,40}\ball\b)/i.test(text);
+  const confirmedRequest = affirmative
+    && /\b(?:would you like me|shall i|should i|proceed)\b/i.test(contextText ?? "")
+    && /\b(?:merge|reviewing and merging|review and merge)\b/i.test(contextText ?? "")
+    && (/(?:\bopen\b|\beligible\b)\s+(?:prs?|pull\s+requests?)\b/i.test(contextText ?? "")
+      || /\b(?:prs?|pull\s+requests?)\b[\s\S]{0,80}\beligible\b/i.test(contextText ?? "")
+      || /\ball\b[\s\S]{0,80}\b(?:prs?|pull\s+requests?)\b/i.test(combined));
+  if (!directRequest && !confirmedRequest) return null;
+
+  const repository = resolveDeterministicRepository(combined, repositories);
+  if (repository === undefined) return null;
+
+  const squash = /\bsquash\b/i.test(combined);
+  return {
+    reply: `I’ll review and merge the open pull requests in ${repository} sequentially${reviewOverride ? " with the confirmed review override" : ""}.`,
+    actions: [{
+      kind: "merge_all_open",
+      repository,
+      ...(reviewOverride ? { reviewOverride: true } : {}),
+      ...(squash ? { mergeMethod: "squash" as const } : {})
+    }]
+  };
+}
+
 function parseDeterministicReviewMergeCommand(text: string, contextText?: string | null, repositories: Awaited<ReturnType<typeof listActiveRepositories>> = []): ConversationResult | null {
   const combined = [contextText ?? "", text].join("\n");
   if (!/\bmerge\b/i.test(text) || !/\brev(?:iew|ew|eiw)\w*\b/i.test(text)) return null;
@@ -704,12 +760,21 @@ function resolveDeterministicRepository(text: string, repositories: Awaited<Retu
   const fullName = text.match(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\b/)?.[1];
   if (fullName !== undefined) return fullName;
   const shortName = text.match(/\bon\s+([A-Za-z0-9_.-]+)\b/i)?.[1];
-  if (shortName === undefined) return undefined;
-  return repositories.find((repository) =>
-    repository.name.toLowerCase() === shortName.toLowerCase() ||
-    repository.owner.toLowerCase() === shortName.toLowerCase() ||
-    repository.full_name.toLowerCase() === shortName.toLowerCase()
-  )?.full_name;
+  if (shortName !== undefined) {
+    const exact = repositories.find((repository) =>
+      repository.name.toLowerCase() === shortName.toLowerCase() ||
+      repository.owner.toLowerCase() === shortName.toLowerCase() ||
+      repository.full_name.toLowerCase() === shortName.toLowerCase()
+    );
+    if (exact !== undefined) return exact.full_name;
+  }
+
+  const normalizedText = text.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  const normalizedMatches = repositories.filter((repository) => {
+    const repositoryName = repository.name.toLowerCase().replace(/[^a-z0-9]+/g, "");
+    return repositoryName.length >= 6 && normalizedText.includes(repositoryName);
+  });
+  return normalizedMatches.length === 1 ? normalizedMatches[0].full_name : undefined;
 }
 function isRecord(value: unknown): value is Record<string, any> { return typeof value === "object" && value !== null && !Array.isArray(value); }
 
