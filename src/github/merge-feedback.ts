@@ -25,6 +25,22 @@ export function describeUnbypassableMergeFailure(reason: string): string | null 
   return null;
 }
 
+/**
+ * Distinguishes "this commit has no result for a required check yet" - which updating the
+ * branch fixes, because the update triggers a fresh CI run - from "the check ran and
+ * failed", which it does not. Whether an out-of-date branch blocks a merge at all depends
+ * on the repository's ruleset, so this is decided from GitHub's actual rejection rather
+ * than assumed from mergeable_state.
+ */
+export function isStaleBranchRejection(reason: string): boolean {
+  if (/is failing\b/i.test(reason)) {
+    return false;
+  }
+
+  return /required status check[\s\S]*is expected/i.test(reason)
+    || /not up to date|out.of.date|base branch was modified/i.test(reason);
+}
+
 export async function postPullRequestBlockComment({
   owner,
   repository,

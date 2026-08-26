@@ -62,5 +62,10 @@
       "binding": "KV",
       "id": "4e32087b149c413a90aa91351eddd0e7"
     }
-  ]
+  ],
+  // Safety net only. Webhooks remain the primary path; this re-checks work already known
+  // to be outstanding so a missed or out-of-order delivery cannot strand a queued merge.
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  }
 }

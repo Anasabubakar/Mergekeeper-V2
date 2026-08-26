@@ -94,6 +94,7 @@ export async function resumeMergeIntent({
       kind: "merge",
       repository: repository.full_name,
       pullRequestNumber: intent.pr_number,
+      resumed: true,
       ...(intent.review_override === 1 ? { reviewOverride: true } : {}),
       ...(intent.merge_method === null ? {} : { mergeMethod: intent.merge_method }),
       ...(intent.batch_started_at_ms === 0 ? {} : { batchStartedAtMs: intent.batch_started_at_ms })

@@ -58,8 +58,9 @@ test("stays silent when the merge is deferred again", async () => {
 
   assert.equal(outcome, "waiting");
   assert.equal(telegram.length, 0);
+  // It tries the merge first, and only refreshes once GitHub rejects it as stale.
+  assert.equal(github.some((request) => request.url.endsWith("/merge")), true);
   assert.equal(github.some((request) => request.url.endsWith("/update-branch")), true);
-  assert.equal(github.some((request) => request.url.endsWith("/merge")), false);
 });
 
 test("collapses the webhook burst a single commit produces into one attempt", async () => {
@@ -273,6 +274,13 @@ function githubFetcher(captured, { mergeableState, mergeStatus = 200 } = {}) {
     if (request.url.endsWith("/merge")) {
       if (mergeStatus !== 200) {
         return Response.json({ message: "Resource not accessible by integration" }, { status: mergeStatus });
+      }
+      // A repository that requires up-to-date branches rejects a stale merge like this.
+      if (mergeableState === "behind") {
+        return Response.json(
+          { message: "Repository rule violations found\n\nRequired status check \"build-and-test\" is expected." },
+          { status: 405 }
+        );
       }
       return Response.json({ merged: true, message: "Pull Request successfully merged", sha: "merge1" });
     }

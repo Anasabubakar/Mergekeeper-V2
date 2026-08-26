@@ -278,17 +278,28 @@ test("automatically updates an out-of-date branch instead of waiting", async () 
       if (request.url.endsWith("/pulls/73/update-branch")) {
         return Response.json({ message: "Updating pull request branch.", url: "https://example" });
       }
+      // A repository requiring up-to-date branches rejects the stale merge like this.
+      if (request.url.endsWith("/pulls/73/merge")) {
+        return Response.json(
+          { message: "Repository rule violations found\n\nRequired status check \"build-and-test\" is expected." },
+          { status: 405 }
+        );
+      }
+      if (request.url.endsWith("/reviews")) {
+        return Response.json({ id: 992, state: "APPROVED", html_url: "https://github.com/example-org/example-repo/pull/73#pullrequestreview-992" });
+      }
       if (request.url.includes("/issues/73/comments?per_page=100")) return Response.json([]);
       if (request.url.endsWith("/issues/73/comments")) {
         return Response.json({ id: 993, html_url: "https://github.com/example-org/example-repo/pull/73#issuecomment-993" });
       }
       throw new Error("Unexpected GitHub request: " + request.url);
-    }
+    },
+    telegramFetcher: async () => Response.json({ ok: true, result: { message_id: 91 } })
   });
 
   assert.equal(outcome, "branch_updating");
-  assert.equal(requests.some((request) => request.url.endsWith("/reviews")), false);
-  assert.equal(requests.some((request) => request.url.endsWith("/merge")), false);
+  // The merge is attempted first; the refresh is the response to GitHub's rejection.
+  assert.equal(requests.some((request) => request.url.endsWith("/merge")), true);
   const updateRequest = requests.find((request) => request.url.endsWith("/update-branch"));
   assert.equal(updateRequest.method, "PUT");
   assert.deepEqual(await updateRequest.json(), { expected_head_sha: "abc123" });

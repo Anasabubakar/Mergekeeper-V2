@@ -15,7 +15,7 @@ import {
   mergeGitHubPullRequest,
   updateGitHubPullRequestBranch
 } from "../github/merge-client.ts";
-import { describeUnbypassableMergeFailure, postPullRequestBlockComment } from "../github/merge-feedback.ts";
+import { describeUnbypassableMergeFailure, isStaleBranchRejection, postPullRequestBlockComment } from "../github/merge-feedback.ts";
 import {
   createGitHubPullRequestReview,
   upsertGitHubIssueComment
@@ -168,19 +168,6 @@ export async function evaluateMergeDecision({
     return "merge_conflict";
   }
 
-  if (current.mergeableState === "behind") {
-    return await updateBehindBranch({
-      database,
-      maintainerId,
-      repository,
-      pullRequest,
-      headSha,
-      installationToken,
-      telegramUserId,
-      githubFetcher
-    });
-  }
-
   const claimed = await claimPullRequestDecision(
     database,
     maintainerId,
@@ -252,15 +239,62 @@ export async function evaluateMergeDecision({
       fetcher: telegramFetcher
     });
 
-    const merge = await mergeGitHubPullRequest({
-      owner: repository.owner,
-      repository: repository.name,
-      pullRequestNumber: pullRequest.pr_number,
-      token: installationToken,
-      headSha,
-      mergeMethod: repository.merge_method,
-      fetcher: githubFetcher
-    });
+    // Only refresh the branch if GitHub actually rejects the merge for being stale -
+    // whether "behind" blocks depends on the repository ruleset, not on the flag alone.
+    let merge: Awaited<ReturnType<typeof mergeGitHubPullRequest>>;
+    try {
+      merge = await mergeGitHubPullRequest({
+        owner: repository.owner,
+        repository: repository.name,
+        pullRequestNumber: pullRequest.pr_number,
+        token: installationToken,
+        headSha,
+        mergeMethod: repository.merge_method,
+        fetcher: githubFetcher
+      });
+    } catch (error) {
+      const rejection = error instanceof Error ? error.message : "";
+      if (current.mergeableState === "behind" && isStaleBranchRejection(rejection)) {
+        await completePullRequestDecision(
+          database,
+          maintainerId,
+          repository.id,
+          pullRequest.github_pull_request_id,
+          "awaiting_ci"
+        );
+        return await updateBehindBranch({
+          database,
+          maintainerId,
+          repository,
+          pullRequest,
+          headSha,
+          installationToken,
+          telegramUserId,
+          githubFetcher
+        });
+      }
+      throw error;
+    }
+
+    if (!merge.merged && current.mergeableState === "behind" && isStaleBranchRejection(merge.message)) {
+      await completePullRequestDecision(
+        database,
+        maintainerId,
+        repository.id,
+        pullRequest.github_pull_request_id,
+        "awaiting_ci"
+      );
+      return await updateBehindBranch({
+        database,
+        maintainerId,
+        repository,
+        pullRequest,
+        headSha,
+        installationToken,
+        telegramUserId,
+        githubFetcher
+      });
+    }
 
     if (!merge.merged) {
       await completePullRequestDecision(

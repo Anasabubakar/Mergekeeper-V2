@@ -43,6 +43,16 @@ test("a manual merge override updates an out-of-date branch instead of failing",
       if (request.url.endsWith("/pulls/666/update-branch")) {
         return Response.json({ message: "Updating pull request branch.", url: "https://example" }, { status: 202 });
       }
+      if (request.url.endsWith("/pulls/666/reviews")) {
+        return Response.json({ id: 992, state: "APPROVED", html_url: "https://github.com/TrusTrove/TrusTrove-contract/pull/666#pullrequestreview-992" });
+      }
+      // A repository requiring up-to-date branches rejects the stale merge like this.
+      if (request.url.endsWith("/pulls/666/merge")) {
+        return Response.json(
+          { message: "Repository rule violations found\n\nRequired status check \"build-and-test\" is expected." },
+          { status: 405 }
+        );
+      }
       if (request.url.includes("/issues/666/comments?per_page=100")) return Response.json([]);
       if (request.url.endsWith("/issues/666/comments")) {
         return Response.json({ id: 991, html_url: "https://github.com/TrusTrove/TrusTrove-contract/pull/666#issuecomment-991" });
@@ -64,7 +74,8 @@ test("a manual merge override updates an out-of-date branch instead of failing",
     database.statements.some((statement) => statement.sql.includes("INSERT INTO merge_intents")),
     true
   );
-  assert.equal(requests.some((request) => request.url.endsWith("/merge")), false);
+  // The merge is attempted first; the refresh is the response to GitHub's rejection.
+  assert.equal(requests.some((request) => request.url.endsWith("/merge")), true);
   const updateRequest = requests.find((request) => request.url.endsWith("/update-branch"));
   assert.equal(updateRequest.method, "PUT");
   assert.deepEqual(await updateRequest.json(), { expected_head_sha: "abc123" });

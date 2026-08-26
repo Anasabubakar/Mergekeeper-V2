@@ -2,6 +2,7 @@ import { handleGitHubWebhook } from "./github/webhook.ts";
 import { handleGitHubSetup } from "./github/setup.ts";
 import { handleTelegramWebhook } from "./telegram/webhook.ts";
 import { getRepositoryAgentStubByName } from "./agents/repository-agent-client.ts";
+import { reconcilePendingWork } from "./review/reconcile.ts";
 
 export { RepositoryAgent } from "./agents/repository-agent.ts";
 export type { RepositoryAgentConfig } from "./agents/repository-agent-config.ts";
@@ -15,6 +16,25 @@ const JSON_HEADERS = {
 
 
 export default {
+  async scheduled(_controller, env, ctx): Promise<void> {
+    ctx.waitUntil(
+      reconcilePendingWork(env)
+        .then((summary) => {
+          if (summary.resumedIntents > 0 || summary.recheckedPullRequests > 0) {
+            console.log(JSON.stringify({ log: "reconcile_completed", ...summary }));
+          }
+        })
+        .catch((error: unknown) => {
+          console.error(
+            JSON.stringify({
+              log: "reconcile_failed",
+              message: error instanceof Error ? error.message : "unknown_error"
+            })
+          );
+        })
+    );
+  },
+
   async fetch(request, env, ctx): Promise<Response> {
     const url = new URL(request.url);
 

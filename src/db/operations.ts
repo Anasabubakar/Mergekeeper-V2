@@ -1609,6 +1609,81 @@ export async function claimTelegramNotification(
   return result.meta.changes === 1;
 }
 
+export interface PendingWorkRepository {
+  maintainer_id: number;
+  repo_id: number;
+  github_repository_id: number;
+  telegram_user_id: number;
+}
+
+/**
+ * Repositories that still have queued merges, for the scheduled reconciler. Scoped to
+ * maintainers who have not switched the agent off, so /off really does stop all work.
+ */
+export async function listRepositoriesWithPendingMergeIntents(
+  database: D1Database,
+  limit = 10,
+  now = new Date()
+): Promise<PendingWorkRepository[]> {
+  const result = await database
+    .prepare(
+      `SELECT DISTINCT mi.maintainer_id, mi.repo_id, r.github_repository_id, m.telegram_user_id
+       FROM merge_intents mi
+       JOIN repos r ON r.id = mi.repo_id
+       JOIN maintainers m ON m.id = mi.maintainer_id
+       WHERE mi.state = 'pending'
+         AND mi.expires_at > ?
+         AND r.active = 1
+         AND m.agent_enabled = 1
+       LIMIT ?`
+    )
+    .bind(now.toISOString(), limit)
+    .all<PendingWorkRepository>();
+
+  return result.results;
+}
+
+export interface StalledPullRequest extends PullRequestEventRow {
+  telegram_user_id: number;
+  github_repository_id: number;
+}
+
+/**
+ * Reviewed PRs still parked at awaiting_ci well after their last update. Normally the CI
+ * webhook merges these; this catches the ones where that delivery never arrived or landed
+ * before the review finished writing.
+ */
+export async function listStalledAwaitingCiPullRequests(
+  database: D1Database,
+  staleBefore: Date,
+  limit = 10
+): Promise<StalledPullRequest[]> {
+  const result = await database
+    .prepare(
+      `SELECT p.id, p.maintainer_id, p.repo_id, p.github_pull_request_id, p.pr_number,
+              p.linked_issue_id, p.linked_issue_number, p.opener_handle, p.opener_github_id,
+              p.status, p.ci_status, p.scope_check_result, p.review_summary,
+              p.assignment_status, p.last_reviewed_head_sha, p.last_delivery_id,
+              p.created_at, p.updated_at,
+              m.telegram_user_id, r.github_repository_id
+       FROM pr_events p
+       JOIN repos r ON r.id = p.repo_id
+       JOIN maintainers m ON m.id = p.maintainer_id
+       WHERE p.status = 'awaiting_ci'
+         AND p.updated_at < ?
+         AND p.last_reviewed_head_sha IS NOT NULL
+         AND r.active = 1
+         AND r.merge_permission = 1
+         AND m.agent_enabled = 1
+       ORDER BY p.updated_at ASC
+       LIMIT ?`
+    )
+    .bind(staleBefore.toISOString(), limit)
+    .all<StalledPullRequest>();
+
+  return result.results;
+}
+
 function assertPositiveSafeInteger(value: number, label: string): void {
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new TypeError(`${label} must be a positive integer`);

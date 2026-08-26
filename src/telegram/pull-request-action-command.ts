@@ -7,6 +7,12 @@ export type PullRequestActionCommand =
       mergeMethod?: "squash" | "merge";
       /** Start of the Telegram batch this merge belongs to, so a later /stop can cancel it. */
       batchStartedAtMs?: number;
+      /**
+       * Set when a webhook is resuming a queued merge rather than the maintainer asking
+       * directly. Suppresses the pre-merge digest, which is a useful confirmation when you
+       * just typed the command and pure noise on every automatic retry.
+       */
+      resumed?: boolean;
     }
   | {
       kind: "comment";

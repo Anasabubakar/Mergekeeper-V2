@@ -6,7 +6,7 @@ import {
   mergeGitHubPullRequest,
   updateGitHubPullRequestBranch
 } from "../github/merge-client.ts";
-import { describeUnbypassableMergeFailure, postPullRequestBlockComment } from "../github/merge-feedback.ts";
+import { describeUnbypassableMergeFailure, isStaleBranchRejection, postPullRequestBlockComment } from "../github/merge-feedback.ts";
 import {
   createGitHubIssueComment,
   upsertGitHubIssueComment,
@@ -173,6 +173,7 @@ export async function executePullRequestAction({
       reviewOverride: command.reviewOverride === true,
       mergeMethod: command.mergeMethod,
       batchStartedAtMs: command.batchStartedAtMs,
+      resumed: command.resumed,
       fetcher,
       telegramFetcher
     });
@@ -241,6 +242,7 @@ async function handleMerge({
   reviewOverride,
   mergeMethod,
   batchStartedAtMs,
+  resumed,
   fetcher,
   telegramFetcher
 }: {
@@ -255,6 +257,7 @@ async function handleMerge({
   reviewOverride: boolean;
   mergeMethod?: "squash" | "merge";
   batchStartedAtMs?: number;
+  resumed?: boolean;
   fetcher?: typeof fetch;
   telegramFetcher?: typeof fetch;
 }): Promise<PullRequestActionResult> {
@@ -314,74 +317,34 @@ async function handleMerge({
   if (state.mergeable === false) {
     return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} is not mergeable.`);
   }
-  if (state.mergeableState === "behind") {
-    try {
-      await updateGitHubPullRequestBranch({
-        owner: repository.owner,
-        repository: repository.name,
-        pullRequestNumber,
-        token: installationToken,
-        expectedHeadSha: state.headSha,
-        fetcher
-      });
-      await recordMergeIntent({
-        database,
-        maintainerId,
-        repository,
-        pullRequestNumber,
-        chatId,
-        reviewOverride,
-        mergeMethod,
-        waitingOn: "branch_update",
-        headSha: state.headSha,
-        batchStartedAtMs
-      });
-      try {
-        await upsertGitHubIssueComment({
-          owner: repository.owner,
-          repository: repository.name,
-          issueNumber: pullRequestNumber,
-          token: installationToken,
-          marker: "<!-- mergekeeper:branch-update -->",
-          body:
-            "<!-- mergekeeper:branch-update -->\n" +
-            "**MergeKeeper merge status**\n\n" +
-            "Status: **updating branch**\n\n" +
-            "This branch is out-of-date with the base branch. MergeKeeper requested an automatic update per the maintainer's merge request. CI will run on the new commit and MergeKeeper will resume the merge decision automatically once it reports.",
-          fetcher
-        });
-      } catch (error) {
-        console.error(JSON.stringify({ log: "github_manual_branch_update_comment_failed", repository: repository.full_name, pullRequestNumber, message: error instanceof Error ? error.message : "unknown_error" }));
-      }
-      return deferred(`Merge deferred - ${repository.full_name} PR #${pullRequestNumber} was out-of-date with its base branch. MergeKeeper requested an automatic update and will merge it once CI passes on the new commit.`);
-    } catch (error) {
-      return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} is out-of-date with its base branch, and the automatic update failed: ${error instanceof Error ? error.message : "unknown error"}`);
-    }
-  }
   if (!reviewOverride && (event === null || event.linked_issue_number === null)) {
     return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} has no linked issue.`);
   }
 
   const selectedMergeMethod = mergeMethod ?? repository.merge_method;
 
-  await sendTelegramMessage({
-    token,
-    chatId,
-    text: formatTelegramPreMergeStatus({
-      repository: repository.full_name,
-      pullRequestNumber,
-      issueNumber: event?.linked_issue_number ?? null,
-      reviewSummary: reviewOverride
-        ? "Maintainer explicitly authorized merge without a MergeKeeper review."
-        : event?.review_summary ?? "Maintainer requested merge after review.",
-      scopeStatus: event?.scope_check_result === "in_scope" ? "in_scope" : "needs_call",
-      ciNote: reviewOverride
-        ? ciState === "unknown" ? "bypassed by maintainer"
-          : `bypassed by maintainer${ciState === "failing" ? " (reported failing)" : ""}`
-        : ciNote
-    }),
-    fetcher: telegramFetcher
-  });
+  // On an automatic resume this digest would fire on every retry of every queued PR, so
+  // it is reserved for merges the maintainer just asked for by hand.
+  if (!resumed) {
+    await sendTelegramMessage({
+      token,
+      chatId,
+      text: formatTelegramPreMergeStatus({
+        repository: repository.full_name,
+        pullRequestNumber,
+        issueNumber: event?.linked_issue_number ?? null,
+        reviewSummary: reviewOverride
+          ? "Maintainer explicitly authorized merge without a MergeKeeper review."
+          : event?.review_summary ?? "Maintainer requested merge after review.",
+        scopeStatus: event?.scope_check_result === "in_scope" ? "in_scope" : "needs_call",
+        ciNote: reviewOverride
+          ? ciState === "unknown" ? "bypassed by maintainer"
+            : `bypassed by maintainer${ciState === "failing" ? " (reported failing)" : ""}`
+          : ciNote
+      }),
+      fetcher: telegramFetcher
+    });
+  }
 
   if (reviewOverride) {
     await createGitHubPullRequestReview({
@@ -396,16 +359,86 @@ async function handleMerge({
     });
   }
 
-  const merge = await mergeGitHubPullRequest({
-    owner: repository.owner,
-    repository: repository.name,
-    pullRequestNumber,
-    token: installationToken,
-    headSha: state.headSha,
-    mergeMethod: selectedMergeMethod,
-    fetcher
-  });
+  // Attempt the merge before assuming an out-of-date branch is a blocker: whether "behind"
+  // actually blocks depends on the repository's ruleset, which only GitHub can adjudicate.
+  // Pre-emptively updating instead would loop forever on repos that don't require it.
+  const deferForStaleBranch = async (reason: string): Promise<PullRequestActionResult | null> => {
+    if (state.mergeableState !== "behind" || !isStaleBranchRejection(reason)) {
+      return null;
+    }
+
+    try {
+      await updateGitHubPullRequestBranch({
+        owner: repository.owner,
+        repository: repository.name,
+        pullRequestNumber,
+        token: installationToken,
+        expectedHeadSha: state.headSha,
+        fetcher
+      });
+    } catch (error) {
+      return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} is out-of-date with its base branch, and the automatic update failed: ${error instanceof Error ? error.message : "unknown error"}`);
+    }
+
+    await recordMergeIntent({
+      database,
+      maintainerId,
+      repository,
+      pullRequestNumber,
+      chatId,
+      reviewOverride,
+      mergeMethod,
+      waitingOn: "branch_update",
+      headSha: state.headSha,
+      batchStartedAtMs
+    });
+
+    try {
+      await upsertGitHubIssueComment({
+        owner: repository.owner,
+        repository: repository.name,
+        issueNumber: pullRequestNumber,
+        token: installationToken,
+        marker: "<!-- mergekeeper:branch-update -->",
+        body:
+          "<!-- mergekeeper:branch-update -->\n" +
+          "**MergeKeeper merge status**\n\n" +
+          "Status: **updating branch**\n\n" +
+          "This branch is out-of-date with the base branch and the repository requires it to be current. MergeKeeper requested an automatic update; CI will run on the new commit and MergeKeeper will merge once it passes.",
+        fetcher
+      });
+    } catch (error) {
+      console.error(JSON.stringify({ log: "github_manual_branch_update_comment_failed", repository: repository.full_name, pullRequestNumber, message: error instanceof Error ? error.message : "unknown_error" }));
+    }
+
+    return deferred(`Merge deferred - ${repository.full_name} PR #${pullRequestNumber} was out-of-date with its base branch. MergeKeeper requested an automatic update and will merge it once CI passes on the new commit.`);
+  };
+
+  let merge: Awaited<ReturnType<typeof mergeGitHubPullRequest>>;
+  try {
+    merge = await mergeGitHubPullRequest({
+      owner: repository.owner,
+      repository: repository.name,
+      pullRequestNumber,
+      token: installationToken,
+      headSha: state.headSha,
+      mergeMethod: selectedMergeMethod,
+      fetcher
+    });
+  } catch (error) {
+    const rejection = error instanceof Error ? error.message : "";
+    const staleBranchOutcome = await deferForStaleBranch(rejection);
+    if (staleBranchOutcome !== null) {
+      return staleBranchOutcome;
+    }
+    throw error;
+  }
+
   if (!merge.merged) {
+    const staleBranchOutcome = await deferForStaleBranch(merge.message);
+    if (staleBranchOutcome !== null) {
+      return staleBranchOutcome;
+    }
     await settleMergeIntentIfUnbypassable({ database, maintainerId, repository, pullRequestNumber, reason: merge.message });
     return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber}\n${merge.message}`);
   }
