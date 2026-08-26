@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
 import test from "node:test";
 
-import { handleConversationalTelegramMessage, hasExplicitReviewOverride, parseDeterministicAllOpenCommand, parseDeterministicBatchCommand, shouldOverrideDependencyBotMissingIssue } from "../src/telegram/conversation-agent.ts";
+import { handleConversationalTelegramMessage, hasExplicitReviewOverride, parseDeterministicAllOpenCommand, parseDeterministicBatchCommand, parseDeterministicReviewMergeCommand, shouldOverrideDependencyBotMissingIssue } from "../src/telegram/conversation-agent.ts";
 import { encryptProviderApiKey } from "../src/ai/provider-credentials.ts";
 
 const provider = {
@@ -13,6 +14,11 @@ const encryptionKey = Buffer.from("a".repeat(32)).toString("base64url");
 const encryptedProviderKey = await encryptProviderApiKey(provider.apiKey, {
   maintainerId: 1,
   encryptionKey
+});
+const { privateKey: githubPrivateKey } = generateKeyPairSync("rsa", {
+  modulusLength: 2048,
+  privateKeyEncoding: { format: "pem", type: "pkcs1" },
+  publicKeyEncoding: { format: "pem", type: "spki" }
 });
 
 test("answers a natural-language maintainer request and applies a validated hold action", async () => {
@@ -590,6 +596,105 @@ test("an explicit squash overrides only missing-issue dependency-bot PRs", () =>
   assert.equal(shouldOverrideDependencyBotMissingIssue({ opener_handle: "contributor", status: "missing_linked_issue" }, "squash"), false);
   assert.equal(shouldOverrideDependencyBotMissingIssue({ opener_handle: "dependabot[bot]", status: "needs_changes" }, "squash"), false);
   assert.equal(shouldOverrideDependencyBotMissingIssue({ opener_handle: "dependabot[bot]", status: "missing_linked_issue" }, "merge"), false);
+});
+
+test("recognizes merge override and merge without review as explicit overrides", () => {
+  assert.equal(hasExplicitReviewOverride("Merge override", null), true);
+  assert.equal(hasExplicitReviewOverride("Merge without review", null), true);
+});
+
+test("resolves the PR number from an escalation-style reply context without a literal PR prefix", () => {
+  const contextText = "⚠️ Multiple issues — TrusTrove/TrusTrove-contract #666\nLinked issues: #616, #123\nOpened by: 69starman\nYour call — reply with the issue number to review against.";
+
+  const withoutReview = parseDeterministicReviewMergeCommand("Merge without review", contextText, [], true);
+  assert.deepEqual(withoutReview?.actions, [{
+    kind: "review",
+    repository: "TrusTrove/TrusTrove-contract",
+    pullRequestNumber: 666,
+    mergeAfter: true,
+    reviewOverride: true
+  }]);
+
+  const overrideOnly = parseDeterministicReviewMergeCommand("Merge override", contextText, [], true);
+  assert.deepEqual(overrideOnly?.actions, [{
+    kind: "review",
+    repository: "TrusTrove/TrusTrove-contract",
+    pullRequestNumber: 666,
+    mergeAfter: true,
+    reviewOverride: true
+  }]);
+});
+
+test("does not fire the review-merge parser on plain review/merge wording without an override", () => {
+  const contextText = "⚠️ Multiple issues — TrusTrove/TrusTrove-contract #666\nLinked issues: #616, #123";
+  assert.equal(parseDeterministicReviewMergeCommand("Merge override", contextText, [], false), null);
+});
+
+test("a merge-without-review reply to a multi-issue escalation skips the automated review entirely", async () => {
+  const contextText = "⚠️ Multiple issues — TrusTrove/TrusTrove-contract #666\nLinked issues: #616, #123\nOpened by: 69starman\nYour call — reply with the issue number to review against.";
+  const database = createDatabase({
+    firstResults: [
+      providerRow(),
+      { id: 19, maintainer_id: 1, github_repository_id: 987654, github_installation_id: 222333444, owner: "TrusTrove", name: "TrusTrove-contract", full_name: "TrusTrove/TrusTrove-contract", merge_permission: 0, merge_method: "squash", review_strictness: "standard", custom_guidance: null, connected_mcp_json: "[]", active: 1, created_at: "2026-08-26", updated_at: "2026-08-26" }
+    ],
+    allResults: [
+      result({ results: [{
+        id: 19, maintainer_id: 1, github_repository_id: 987654, github_installation_id: 222333444,
+        owner: "TrusTrove", name: "TrusTrove-contract", full_name: "TrusTrove/TrusTrove-contract",
+        merge_permission: 0, merge_method: "squash", review_strictness: "standard", custom_guidance: null,
+        connected_mcp_json: "[]", active: 1, created_at: "2026-08-26", updated_at: "2026-08-26"
+      }] })
+    ]
+  });
+  const githubRequests = [];
+  const messages = [];
+
+  const handled = await handleConversationalTelegramMessage({
+    database,
+    maintainerId: 1,
+    encryptionKey,
+    text: "Merge without review",
+    contextText,
+    chatId: 6276900263,
+    token: "123:test",
+    githubAppId: "4355710",
+    githubPrivateKey,
+    githubWebhookSecret: "webhook-secret",
+    aiFetcher: async () => {
+      throw new Error("The AI provider must not be called for a deterministic override reply");
+    },
+    githubFetcher: async (input, init) => {
+      const request = new Request(input, init);
+      githubRequests.push(request);
+
+      if (request.url.endsWith("/access_tokens")) {
+        return Response.json({ token: "ghs_example-installation-token", expires_at: "2026-08-16T13:00:00Z" }, { status: 201 });
+      }
+      if (request.url.endsWith("/pulls/666")) {
+        return Response.json({ state: "open", draft: false, head: { sha: "abc123" }, mergeable: true });
+      }
+      if (request.url.includes("/issues/666/comments?per_page=100")) return Response.json([]);
+      if (request.url.endsWith("/issues/666/comments")) {
+        return Response.json({ id: 991, html_url: "https://github.com/TrusTrove/TrusTrove-contract/pull/666#issuecomment-991" });
+      }
+      throw new Error("Unexpected GitHub request: " + request.url);
+    },
+    fetcher: async (input, init) => {
+      const request = new Request(input, init);
+      messages.push(request);
+      return telegramResponse(request);
+    }
+  });
+
+  assert.equal(handled, "conversation_replied");
+  // The buggy behavior re-derives linked issues from the PR body and re-escalates;
+  // asserting no /issues/616 or /issues/123 lookup happened proves the automated
+  // review was skipped rather than re-run.
+  assert.equal(githubRequests.some((request) => /\/issues\/(616|123)$/.test(request.url)), false);
+  const finalMessage = messages.at(-1);
+  const finalBody = await finalMessage.json();
+  assert.match(finalBody.text, /Skipping the automated review/);
+  assert.match(finalBody.text, /Merge blocked - merging is disabled/);
 });
 
 function providerRow() {

@@ -165,33 +165,108 @@ test("deactivates repositories removed from a GitHub installation", async () => 
   assert.deepEqual(database.batches[0][1].bindings, [7, 222333444, 987655]);
 });
 
-test("persists and alerts the installation owner when a new PR links multiple issues", async () => {
-  const multiIssuePayload = createMultiIssuePayload();
+test("reviews a PR against the combined scope when multiple issues are linked", async () => {
+  const encryptedProviderKey = await encryptProviderApiKey("sk-test-provider-key", {
+    maintainerId: 7,
+    encryptionKey
+  });
   const database = createDatabase([
     {
       maintainer_id: 7,
       telegram_user_id: 812345678,
       github_installation_id: 222333444
     },
-    { id: 19 },
-    { id: 23 }
+    repositoryRow(),
+    { assignee_handle: "@OctoCat", assignee_github_id: 12345 },
+    null,
+    { id: 23 },
+    null,
+    {
+      ai_base_url: "https://api.example.test/v1",
+      ai_model: "gpt-5.6-sol",
+      ai_api_key_ciphertext: encryptedProviderKey.ciphertext,
+      ai_api_key_nonce: encryptedProviderKey.nonce,
+      ai_api_key_version: encryptedProviderKey.version
+    },
+    null,
+    reviewedPullRequestEvent()
   ]);
   const kv = createKv();
-  let telegramRequest;
+  const githubRequests = [];
+  const telegramRequests = [];
+  let aiRequestBody;
   let background;
 
   const response = await handleGitHubWebhook(
-    createRequest(multiIssuePayload),
+    createRequest(createMultiIssuePayload()),
     {
       DB: database,
+      AI_CONFIG_ENCRYPTION_KEY: encryptionKey,
+      GITHUB_APP_ID: "4355710",
+      GITHUB_APP_PRIVATE_KEY: privateKey,
       GITHUB_WEBHOOK_SECRET: secret,
       KV: kv,
       TELEGRAM_BOT_TOKEN: "1234567890:telegram-test-token"
     },
     {
+      githubFetcher: async (input, init) => {
+        const request = new Request(input, init);
+        githubRequests.push(request);
+
+        if (request.url.endsWith("/access_tokens")) {
+          return Response.json(
+            { token: "ghs_example-installation-token", expires_at: "2026-08-16T13:00:00Z" },
+            { status: 201 }
+          );
+        }
+        if (request.url.endsWith("/issues/42")) {
+          return Response.json({
+            id: 998877,
+            number: 42,
+            title: "Keep review state across webhook deliveries",
+            body: "Persist review context in D1.",
+            state: "open",
+            html_url: "https://github.com/example-org/example-repo/issues/42"
+          });
+        }
+        if (request.url.endsWith("/issues/57")) {
+          return Response.json({
+            id: 998888,
+            number: 57,
+            title: "Add regression coverage",
+            body: "Add tests for the review flow.",
+            state: "open",
+            html_url: "https://github.com/example-org/example-repo/issues/57"
+          });
+        }
+        if (request.url.includes("/check-runs")) return Response.json({ total_count: 0, check_runs: [] });
+        if (request.url.includes("/status?")) return Response.json({ state: "pending", total_count: 0, statuses: [] });
+        if (request.url.includes("/issues/73/comments?per_page=100")) return Response.json([]);
+        if (request.url.includes("/comments")) {
+          return Response.json({ id: 991, html_url: "https://github.com/example-org/example-repo/pull/73#issuecomment-991" });
+        }
+        return new Response("diff --git a/src/state.ts b/src/state.ts\n+await saveReview();");
+      },
+      aiFetcher: async (input, init) => {
+        aiRequestBody = JSON.parse(init.body);
+        return Response.json({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  scope: "in_scope",
+                  verdict: "clean",
+                  summary: "The change matches the combined scope of both linked issues.",
+                  findings: []
+                })
+              }
+            }
+          ]
+        });
+      },
       telegramFetcher: async (input, init) => {
-        telegramRequest = new Request(input, init);
-        return Response.json({ ok: true, result: { message_id: 81 } });
+        telegramRequests.push(new Request(input, init));
+        return Response.json({ ok: true, result: { message_id: 82 } });
       },
       waitUntil: (promise) => {
         background = promise;
@@ -201,23 +276,27 @@ test("persists and alerts the installation owner when a new PR links multiple is
 
   assert.equal(response.status, 202);
   await background;
-  assert.deepEqual(await telegramRequest.json(), {
+  assert.deepEqual(await telegramRequests[0].json(), {
     chat_id: 812345678,
     text: [
-      "⚠️ Multiple issues — example-org/example-repo #73",
-      "Linked issues: #42, #57",
-      "Opened by: octocat",
-      "Your call — reply with the issue number to review against."
+      " New PR — example-org/example-repo",
+      "Issue: #42 — Keep review state across webhook deliveries (+#57)",
+      "PR: #73",
+      "Opened by: octocat"
     ].join("\n")
   });
 
+  const reviewInput = JSON.parse(aiRequestBody.messages[1].content);
+  assert.match(reviewInput.issue.title, /#42, #57/);
+  assert.match(reviewInput.issue.body, /Issue #42: Keep review state/);
+  assert.match(reviewInput.issue.body, /Issue #57: Add regression coverage/);
 
-  const prInsert = database.statements.find((statement) =>
-    statement.sql.includes("INSERT INTO pr_events")
-  );
-  assert.equal(prInsert.bindings[8], "multiple_linked_issues");
-  assert.equal(prInsert.bindings[10], "needs_maintainer_decision");
-  assert.equal(prInsert.bindings[14], "delivery-123");
+  const prInsert = database.statements
+    .filter((statement) => statement.sql.includes("INSERT INTO pr_events"))
+    .at(-1);
+  assert.equal(prInsert.bindings[5], 42);
+  assert.equal(prInsert.bindings[8], "awaiting_ci");
+  assert.equal(prInsert.bindings[10], "in_scope");
   assert.equal(kv.values.get("github:delivery:delivery-123"), "completed");
 });
 
@@ -1074,7 +1153,10 @@ function createMultiIssuePayload() {
     pull_request: {
       id: 777888,
       number: 73,
+      title: "Persist PR review state",
       body: "Fixes #42 and resolves example-org/example-repo#57.",
+      base: { ref: "main" },
+      head: { sha: "abc123" },
       user: { id: 12345, login: "octocat" }
     }
   });

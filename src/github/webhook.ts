@@ -30,7 +30,7 @@ import {
 import { evaluateMergeDecision, type MergeDecisionOutcome } from "../review/merge-decision.ts";
 import { sendTelegramMessage } from "../telegram/bot-api.ts";
 import { createGitHubInstallationToken } from "./app-auth.ts";
-import { getGitHubIssue } from "./issue-client.ts";
+import { getGitHubIssue, type GitHubIssue } from "./issue-client.ts";
 import { extractLinkedIssueNumbers } from "./linked-issues.ts";
 import { getGitHubPullRequestDiff, getGitHubPullRequestReviewContext } from "./pull-request-client.ts";
 import {
@@ -557,72 +557,70 @@ async function handlePullRequestEvent(
       return;
     }
 
-    if (linkedIssueNumbers.length > 1) {
-      await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
-        pullRequestId,
-        prNumber: pullRequestNumber,
-        openerHandle,
-        openerGitHubId,
-        status: "multiple_linked_issues",
-        scopeCheckResult: "needs_maintainer_decision",
-        reviewSummary: "Multiple linked issues require maintainer direction before review.",
-        lastDeliveryId: delivery
-      });
-
-      const issueList = linkedIssueNumbers.map((issueNumber) => "#" + issueNumber).join(", ");
-      await sendTelegramMessage({
-        token: env.TELEGRAM_BOT_TOKEN,
-        chatId: installationOwner.telegramUserId,
-        text:
-          "⚠️ Multiple issues — " +
-          fullName +
-          " #" +
-          pullRequestNumber +
-          "\nLinked issues: " +
-          issueList +
-          "\nOpened by: " +
-          openerHandle +
-          "\nYour call — reply with the issue number to review against.",
-        fetcher: telegramFetcher
-      });
-
-      await completeDelivery(env.KV, deliveryKey);
-      return;
-    }
-
     if (env.GITHUB_APP_ID === undefined || env.GITHUB_APP_PRIVATE_KEY === undefined) {
       throw new Error("GitHub App authentication is unavailable");
     }
 
-    const issueNumber = linkedIssueNumbers[0];
     const installationToken = await createGitHubInstallationToken({
       appId: env.GITHUB_APP_ID,
       installationId,
       privateKey: env.GITHUB_APP_PRIVATE_KEY,
       fetcher: githubFetcher
     });
-    const issue = await getGitHubIssue({
+
+    const { resolved: resolvedIssues, failedNumbers } = await resolveLinkedIssues({
       owner,
-      repository: name,
-      issueNumber,
+      name,
+      issueNumbers: linkedIssueNumbers,
       token: installationToken.token,
-      fetcher: githubFetcher
+      githubFetcher
     });
 
-    if (issue === null) {
+    if (resolvedIssues.length === 0) {
       await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
         pullRequestId,
         prNumber: pullRequestNumber,
-        linkedIssueNumber: issueNumber,
+        ...(linkedIssueNumbers.length === 1 ? { linkedIssueNumber: linkedIssueNumbers[0] } : {}),
         openerHandle,
         openerGitHubId,
         status: "linked_issue_unresolved",
         scopeCheckResult: "reference_is_pull_request",
-        reviewSummary: "The linked number resolves to a pull request, not an issue.",
+        reviewSummary: linkedIssueNumbers.length === 1
+          ? "The linked number resolves to a pull request, not an issue."
+          : "None of the linked numbers (" + linkedIssueNumbers.map((n) => "#" + n).join(", ") + ") resolve to an issue.",
         lastDeliveryId: delivery
       });
       await completeDelivery(env.KV, deliveryKey);
       return;
+    }
+
+    // Multiple linked issues are reviewed together against their combined scope
+    // instead of blocking on a maintainer pick — the diff is in scope only if it
+    // reasonably addresses all of them.
+    const issue: GitHubIssue = resolvedIssues.length === 1
+      ? resolvedIssues[0]
+      : {
+          id: resolvedIssues[0].id,
+          number: resolvedIssues[0].number,
+          state: resolvedIssues[0].state,
+          htmlUrl: resolvedIssues[0].htmlUrl,
+          title: "Combined scope across " + resolvedIssues.length + " linked issues: " +
+            resolvedIssues.map((resolvedIssue) => "#" + resolvedIssue.number).join(", "),
+          body: resolvedIssues
+            .map((resolvedIssue) => "### Issue #" + resolvedIssue.number + ": " + resolvedIssue.title + "\n\n" + (resolvedIssue.body ?? "(no description)"))
+            .join("\n\n---\n\n")
+        };
+    const additionalIssueNumbers = resolvedIssues.slice(1).map((resolvedIssue) => resolvedIssue.number);
+
+    if (failedNumbers.length > 0) {
+      console.log(
+        JSON.stringify({
+          log: "github_linked_issue_reference_ignored",
+          repository: fullName,
+          pullRequestNumber,
+          ignoredNumbers: failedNumbers
+        })
+      );
     }
 
     const assignment = await findIssueAssignment(
@@ -693,8 +691,9 @@ async function handlePullRequestEvent(
           repository: fullName,
           pullRequestNumber,
           issueNumber: issue.number,
-          issueTitle: issue.title,
-          contributor: openerHandle
+          issueTitle: resolvedIssues[0].title,
+          contributor: openerHandle,
+          ...(additionalIssueNumbers.length === 0 ? {} : { additionalIssueNumbers })
         }),
         fetcher: telegramFetcher
       });
@@ -974,6 +973,45 @@ async function handlePullRequestEvent(
 
     throw error;
   }
+}
+
+async function resolveLinkedIssues({
+  owner,
+  name,
+  issueNumbers,
+  token,
+  githubFetcher
+}: {
+  owner: string;
+  name: string;
+  issueNumbers: number[];
+  token: string;
+  githubFetcher?: typeof fetch;
+}): Promise<{ resolved: GitHubIssue[]; failedNumbers: number[] }> {
+  const resolved: GitHubIssue[] = [];
+  const failedNumbers: number[] = [];
+
+  for (const issueNumber of issueNumbers) {
+    try {
+      const issue = await getGitHubIssue({
+        owner,
+        repository: name,
+        issueNumber,
+        token,
+        fetcher: githubFetcher
+      });
+
+      if (issue === null) {
+        failedNumbers.push(issueNumber);
+      } else {
+        resolved.push(issue);
+      }
+    } catch {
+      failedNumbers.push(issueNumber);
+    }
+  }
+
+  return { resolved, failedNumbers };
 }
 
 async function applyReviewResult({

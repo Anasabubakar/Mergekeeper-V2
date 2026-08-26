@@ -4,10 +4,13 @@ export function formatTelegramNewPr(input: {
   issueNumber: number;
   issueTitle: string;
   contributor: string;
+  additionalIssueNumbers?: number[];
 }): string {
+  const additional = input.additionalIssueNumbers ?? [];
   return [
     " New PR — " + singleLine(input.repository),
-    "Issue: #" + input.issueNumber + " — " + singleLine(input.issueTitle),
+    "Issue: #" + input.issueNumber + " — " + singleLine(input.issueTitle) +
+      (additional.length === 0 ? "" : " (+" + additional.map((issueNumber) => "#" + issueNumber).join(", ") + ")"),
     "PR: #" + input.pullRequestNumber,
     "Opened by: " + singleLine(input.contributor)
   ].join("\n");

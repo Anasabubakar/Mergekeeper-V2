@@ -145,7 +145,7 @@ export async function handleConversationalTelegramMessage({
       ? await listActiveRepositories(database, maintainerId)
       : deterministicRepositories;
     const deterministicAction = parseDeterministicAllOpenCommand(text, commandContext, commandRepositories, reviewOverrideConfirmed)
-      ?? parseDeterministicReviewMergeCommand(text, commandContext, commandRepositories)
+      ?? parseDeterministicReviewMergeCommand(text, commandContext, commandRepositories, reviewOverrideConfirmed)
       ?? parseDeterministicBatchCommand(text, commandContext, commandRepositories, reviewOverrideConfirmed);
     const result = deterministicAction ?? await runConversationAgent(database, maintainerId, provider, aiFetcher ?? fetcher, reviewOverrideConfirmed, contextText);
     const actionSummary = await applyActions({
@@ -343,35 +343,43 @@ async function applyActions({
       const issueControl = event?.linked_issue_number === null || event?.linked_issue_number === undefined ? null : await findIssueControl(database, maintainerId, repository.id, event.linked_issue_number);
       summaries.push(event === null ? `No review state is recorded for ${repository.full_name} PR #${action.pullRequestNumber}.` : `${repository.full_name} PR #${action.pullRequestNumber}: state ${event.status}, CI ${event.ci_status ?? "unknown"}, hold ${hold ? "on" : "off"}, priority ${issueControl?.priority === 1 ? "high" : "normal"}.`);
     } else if (action.kind === "review") {
-      await reviewPullRequestOnDemand({
-        env: {
-          DB: database,
-          GITHUB_APP_ID: githubAppId as Env["GITHUB_APP_ID"],
-          GITHUB_APP_PRIVATE_KEY: githubPrivateKey,
-          GITHUB_WEBHOOK_SECRET: githubWebhookSecret,
-          AI_CONFIG_ENCRYPTION_KEY: encryptionKey,
-          TELEGRAM_BOT_TOKEN: telegramToken
-        },
-        repository: {
-          owner: repository.owner,
-          name: repository.name,
-          fullName: repository.full_name,
-          repositoryId: repository.github_repository_id,
-          installationId: repository.github_installation_id
-        },
-        pullRequestNumber: action.pullRequestNumber,
-        delivery: `telegram-review:${repository.id}:${action.pullRequestNumber}:${Date.now()}`,
-        githubFetcher,
-        aiFetcher: aiFetcher ?? fetch,
-        telegramFetcher
-      });
-      const reviewEvent = await findPullRequestEventByNumber(database, maintainerId, repository.id, action.pullRequestNumber);
-      summaries.push(formatTelegramPrResult({
-        repository: repository.full_name,
-        pullRequestNumber: action.pullRequestNumber,
-        status: reviewEvent?.status ?? "review_failed",
-        reviewSummary: reviewEvent?.review_summary ?? "Check the PR thread for the result."
-      }));
+      // A maintainer-confirmed review override means "merge without review" -
+      // re-running the automated review here would just re-derive the same
+      // blocker (e.g. multiple/missing linked issues) instead of respecting
+      // the override, the way the batch loop already skips it below.
+      if (action.reviewOverride === true) {
+        summaries.push(`Skipping the automated review for ${repository.full_name} PR #${action.pullRequestNumber} per maintainer override.`);
+      } else {
+        await reviewPullRequestOnDemand({
+          env: {
+            DB: database,
+            GITHUB_APP_ID: githubAppId as Env["GITHUB_APP_ID"],
+            GITHUB_APP_PRIVATE_KEY: githubPrivateKey,
+            GITHUB_WEBHOOK_SECRET: githubWebhookSecret,
+            AI_CONFIG_ENCRYPTION_KEY: encryptionKey,
+            TELEGRAM_BOT_TOKEN: telegramToken
+          },
+          repository: {
+            owner: repository.owner,
+            name: repository.name,
+            fullName: repository.full_name,
+            repositoryId: repository.github_repository_id,
+            installationId: repository.github_installation_id
+          },
+          pullRequestNumber: action.pullRequestNumber,
+          delivery: `telegram-review:${repository.id}:${action.pullRequestNumber}:${Date.now()}`,
+          githubFetcher,
+          aiFetcher: aiFetcher ?? fetch,
+          telegramFetcher
+        });
+        const reviewEvent = await findPullRequestEventByNumber(database, maintainerId, repository.id, action.pullRequestNumber);
+        summaries.push(formatTelegramPrResult({
+          repository: repository.full_name,
+          pullRequestNumber: action.pullRequestNumber,
+          status: reviewEvent?.status ?? "review_failed",
+          reviewSummary: reviewEvent?.review_summary ?? "Check the PR thread for the result."
+        }));
+      }
       if (action.mergeAfter === true) {
         const mergeResult = await executePullRequestAction({
           command: {
@@ -757,17 +765,22 @@ export function parseDeterministicAllOpenCommand(text: string, contextText?: str
   };
 }
 
-function parseDeterministicReviewMergeCommand(text: string, contextText?: string | null, repositories: Awaited<ReturnType<typeof listActiveRepositories>> = []): ConversationResult | null {
+export function parseDeterministicReviewMergeCommand(text: string, contextText?: string | null, repositories: Awaited<ReturnType<typeof listActiveRepositories>> = [], reviewOverride = false): ConversationResult | null {
   const combined = [contextText ?? "", text].join("\n");
-  if (!/\bmerge\b/i.test(text) || !/\brev(?:iew|ew|eiw)\w*\b/i.test(text)) return null;
+  if (!/\bmerge\b/i.test(text) || !(reviewOverride || /\brev(?:iew|ew|eiw)\w*\b/i.test(text))) return null;
 
   const repository = resolveDeterministicRepository(combined, repositories);
-  const pullRequestNumber = Number.parseInt(combined.match(/(?:prs?|pull\s+requests?)\s*#?(\d+)/i)?.[1] ?? "", 10);
+  const pullRequestNumber = Number.parseInt(
+    combined.match(/(?:prs?|pull\s+requests?)\s*#?(\d+)/i)?.[1]
+      ?? combined.match(/\/[A-Za-z0-9_.-]+\s*#(\d+)/)?.[1]
+      ?? "",
+    10
+  );
   if (repository === undefined || !Number.isSafeInteger(pullRequestNumber) || pullRequestNumber <= 0) return null;
 
   return {
-    reply: `I’ll review ${repository} PR #${pullRequestNumber}, then attempt the merge.`,
-    actions: [{ kind: "review", repository, pullRequestNumber, mergeAfter: true }]
+    reply: `I’ll review ${repository} PR #${pullRequestNumber}, then attempt the merge${reviewOverride ? " with the confirmed review override" : ""}.`,
+    actions: [{ kind: "review", repository, pullRequestNumber, mergeAfter: true, ...(reviewOverride ? { reviewOverride: true } : {}) }]
   };
 }
 
