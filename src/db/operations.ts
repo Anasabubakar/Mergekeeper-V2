@@ -19,6 +19,7 @@ export interface RepositoryRow {
   custom_guidance: string | null;
   connected_mcp_json: string;
   active: number;
+  dependency_bot_auto: number;
   created_at: string;
   updated_at: string;
 }
@@ -36,6 +37,7 @@ export interface RepositoryConfig {
   mergeMethod: "squash" | "merge";
   reviewStrictness: ReviewStrictness;
   customGuidance: string | null;
+  dependencyBotAuto?: boolean;
 }
 
 export type ReviewStrictness = "standard" | "strict";
@@ -442,7 +444,7 @@ export async function findRepositoryByGitHubId(
     .prepare(
       `SELECT id, maintainer_id, github_repository_id, github_installation_id,
               owner, name, full_name, merge_permission, merge_method, review_strictness,
-              custom_guidance, connected_mcp_json, active, created_at, updated_at
+              custom_guidance, connected_mcp_json, active, dependency_bot_auto, created_at, updated_at
        FROM repos
        WHERE maintainer_id = ?
          AND github_repository_id = ?`
@@ -463,7 +465,7 @@ export async function findRepositoryById(
     .prepare(
       `SELECT id, maintainer_id, github_repository_id, github_installation_id,
               owner, name, full_name, merge_permission, merge_method, review_strictness,
-              custom_guidance, connected_mcp_json, active, created_at, updated_at
+              custom_guidance, connected_mcp_json, active, dependency_bot_auto, created_at, updated_at
        FROM repos
        WHERE maintainer_id = ?
          AND id = ?`
@@ -484,7 +486,7 @@ export async function findRepositoryByFullName(
     .prepare(
       `SELECT id, maintainer_id, github_repository_id, github_installation_id,
               owner, name, full_name, merge_permission, merge_method, review_strictness,
-              custom_guidance, connected_mcp_json, active, created_at, updated_at
+              custom_guidance, connected_mcp_json, active, dependency_bot_auto, created_at, updated_at
        FROM repos
        WHERE maintainer_id = ?
          AND full_name = ?`
@@ -503,7 +505,7 @@ export async function listActiveRepositories(
     .prepare(
       `SELECT id, maintainer_id, github_repository_id, github_installation_id,
               owner, name, full_name, merge_permission, merge_method, review_strictness,
-              custom_guidance, connected_mcp_json, active, created_at, updated_at
+              custom_guidance, connected_mcp_json, active, dependency_bot_auto, created_at, updated_at
        FROM repos
        WHERE maintainer_id = ?
          AND active = 1
@@ -596,6 +598,7 @@ export async function updateRepositoryConfig(
            merge_method = ?,
            review_strictness = ?,
            custom_guidance = ?,
+           dependency_bot_auto = COALESCE(?, dependency_bot_auto),
            updated_at = CURRENT_TIMESTAMP
        WHERE maintainer_id = ?
          AND github_repository_id = ?`
@@ -605,6 +608,7 @@ export async function updateRepositoryConfig(
       config.mergeMethod,
       config.reviewStrictness,
       config.customGuidance ?? null,
+      config.dependencyBotAuto === undefined ? null : config.dependencyBotAuto ? 1 : 0,
       maintainerId,
       repositoryId
     )
@@ -1222,6 +1226,387 @@ export async function listMaintainerAgentMemory(
     .all<AgentMemoryRow>();
 
   return result.results;
+}
+
+const MERGE_INTENT_COLUMNS =
+  `id, maintainer_id, repo_id, pr_number, github_pull_request_id, review_override,
+   merge_method, state, waiting_on, attempts, branch_updates, last_head_sha,
+   last_error, chat_id, batch_started_at_ms, requested_at, expires_at, updated_at`;
+
+const DEFAULT_MERGE_INTENT_TTL_MS = 6 * 60 * 60 * 1000;
+const DEFAULT_NOTIFICATION_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+
+export type MergeIntentState = "pending" | "merged" | "failed" | "cancelled" | "expired";
+
+export interface MergeIntentRow {
+  id: number;
+  maintainer_id: number;
+  repo_id: number;
+  pr_number: number;
+  github_pull_request_id: number | null;
+  review_override: number;
+  merge_method: "squash" | "merge" | null;
+  state: MergeIntentState;
+  waiting_on: "ci" | "branch_update";
+  attempts: number;
+  branch_updates: number;
+  last_head_sha: string | null;
+  last_error: string | null;
+  chat_id: number;
+  batch_started_at_ms: number;
+  requested_at: string;
+  expires_at: string;
+  updated_at: string;
+}
+
+export interface MergeIntentInput {
+  prNumber: number;
+  chatId: number;
+  reviewOverride: boolean;
+  waitingOn: "ci" | "branch_update";
+  githubPullRequestId?: number | null;
+  mergeMethod?: "squash" | "merge" | null;
+  lastHeadSha?: string | null;
+  batchStartedAtMs?: number;
+  ttlMs?: number;
+}
+
+/**
+ * Records (or revives) the maintainer's intent to merge a pull request. The unique
+ * (repo_id, pr_number) key means re-issuing a command refreshes the existing row and
+ * resets its attempt counters rather than queueing a duplicate.
+ */
+export async function upsertMergeIntent(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  input: MergeIntentInput,
+  now = new Date()
+): Promise<MergeIntentRow> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertPositiveSafeInteger(input.prNumber, "Pull request number");
+  assertOptionalPositiveSafeInteger(input.githubPullRequestId, "GitHub pull request ID");
+
+  if (input.mergeMethod !== undefined && input.mergeMethod !== null) {
+    assertMergeMethod(input.mergeMethod);
+  }
+  if (input.waitingOn !== "ci" && input.waitingOn !== "branch_update") {
+    throw new TypeError("Merge intent waiting_on must be ci or branch_update");
+  }
+  if (!Number.isFinite(now.getTime())) {
+    throw new TypeError("Merge intent timestamp must be valid");
+  }
+
+  const ttlMs = input.ttlMs ?? DEFAULT_MERGE_INTENT_TTL_MS;
+  const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
+  const nowIso = now.toISOString();
+
+  await database
+    .prepare(
+      `INSERT INTO merge_intents
+         (maintainer_id, repo_id, pr_number, github_pull_request_id, review_override,
+          merge_method, state, waiting_on, attempts, branch_updates, last_head_sha,
+          last_error, chat_id, batch_started_at_ms, requested_at, expires_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, 0, 0, ?, NULL, ?, ?, ?, ?, ?)
+       ON CONFLICT (repo_id, pr_number) DO UPDATE SET
+         github_pull_request_id = COALESCE(excluded.github_pull_request_id, merge_intents.github_pull_request_id),
+         review_override = excluded.review_override,
+         merge_method = excluded.merge_method,
+         state = 'pending',
+         waiting_on = excluded.waiting_on,
+         attempts = 0,
+         branch_updates = 0,
+         last_head_sha = COALESCE(excluded.last_head_sha, merge_intents.last_head_sha),
+         last_error = NULL,
+         chat_id = excluded.chat_id,
+         batch_started_at_ms = excluded.batch_started_at_ms,
+         expires_at = excluded.expires_at,
+         updated_at = excluded.updated_at`
+    )
+    .bind(
+      maintainerId,
+      repoId,
+      input.prNumber,
+      input.githubPullRequestId ?? null,
+      input.reviewOverride ? 1 : 0,
+      input.mergeMethod ?? null,
+      input.waitingOn,
+      input.lastHeadSha ?? null,
+      input.chatId,
+      input.batchStartedAtMs ?? 0,
+      nowIso,
+      expiresAt,
+      nowIso
+    )
+    .run();
+
+  const row = await database
+    .prepare(
+      `SELECT ${MERGE_INTENT_COLUMNS}
+       FROM merge_intents
+       WHERE repo_id = ? AND pr_number = ?`
+    )
+    .bind(repoId, input.prNumber)
+    .first<MergeIntentRow>();
+
+  if (row === null) {
+    throw new Error("Merge intent could not be recorded");
+  }
+
+  return row;
+}
+
+export async function findPendingMergeIntent(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  prNumber: number
+): Promise<MergeIntentRow | null> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertPositiveSafeInteger(prNumber, "Pull request number");
+
+  return database
+    .prepare(
+      `SELECT ${MERGE_INTENT_COLUMNS}
+       FROM merge_intents
+       WHERE maintainer_id = ? AND repo_id = ? AND pr_number = ? AND state = 'pending'`
+    )
+    .bind(maintainerId, repoId, prNumber)
+    .first<MergeIntentRow>();
+}
+
+/**
+ * Fallback lookup for CI events that carry no pull_requests[] array (notably fork PRs).
+ * Relies on the head SHA persisted by recordMergeIntentBranchUpdate on synchronize.
+ */
+export async function findPendingMergeIntentByHeadSha(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  headSha: string
+): Promise<MergeIntentRow | null> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertNonEmpty(headSha, "Pull request head SHA");
+
+  return database
+    .prepare(
+      `SELECT ${MERGE_INTENT_COLUMNS}
+       FROM merge_intents
+       WHERE maintainer_id = ? AND repo_id = ? AND state = 'pending' AND last_head_sha = ?
+       ORDER BY pr_number ASC
+       LIMIT 1`
+    )
+    .bind(maintainerId, repoId, headSha)
+    .first<MergeIntentRow>();
+}
+
+export async function listPendingMergeIntents(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  limit = 20
+): Promise<MergeIntentRow[]> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+
+  if (!Number.isSafeInteger(limit) || limit <= 0 || limit > 100) {
+    throw new TypeError("Merge intent limit must be between 1 and 100");
+  }
+
+  const result = await database
+    .prepare(
+      `SELECT ${MERGE_INTENT_COLUMNS}
+       FROM merge_intents
+       WHERE maintainer_id = ? AND repo_id = ? AND state = 'pending'
+       ORDER BY pr_number ASC
+       LIMIT ?`
+    )
+    .bind(maintainerId, repoId, limit)
+    .all<MergeIntentRow>();
+
+  return result.results;
+}
+
+export async function listRecentMergeIntents(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  sinceMs: number,
+  now = new Date()
+): Promise<MergeIntentRow[]> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+
+  const since = new Date(now.getTime() - sinceMs).toISOString();
+  const result = await database
+    .prepare(
+      `SELECT ${MERGE_INTENT_COLUMNS}
+       FROM merge_intents
+       WHERE maintainer_id = ? AND repo_id = ? AND updated_at >= ?
+       ORDER BY pr_number ASC
+       LIMIT 100`
+    )
+    .bind(maintainerId, repoId, since)
+    .all<MergeIntentRow>();
+
+  return result.results;
+}
+
+/**
+ * Optimistic lock guarding against the burst of CI webhooks a single commit produces.
+ * Mirrors claimPullRequestDecision: only the writer whose expectedUpdatedAt still
+ * matches wins, so exactly one webhook attempts the merge.
+ */
+export async function claimMergeIntentAttempt(
+  database: D1Database,
+  intentId: number,
+  expectedUpdatedAt: string,
+  now = new Date()
+): Promise<boolean> {
+  assertPositiveSafeInteger(intentId, "Merge intent ID");
+  assertNonEmpty(expectedUpdatedAt, "Merge intent updated_at");
+
+  const result = await database
+    .prepare(
+      `UPDATE merge_intents
+       SET attempts = attempts + 1,
+           updated_at = ?
+       WHERE id = ?
+         AND state = 'pending'
+         AND updated_at = ?`
+    )
+    .bind(now.toISOString(), intentId, expectedUpdatedAt)
+    .run();
+
+  return result.meta.changes === 1;
+}
+
+export async function recordMergeIntentBranchUpdate(
+  database: D1Database,
+  intentId: number,
+  headSha: string | null,
+  countsAsBranchUpdate = true,
+  now = new Date()
+): Promise<void> {
+  assertPositiveSafeInteger(intentId, "Merge intent ID");
+
+  await database
+    .prepare(
+      `UPDATE merge_intents
+       SET last_head_sha = COALESCE(?, last_head_sha),
+           branch_updates = branch_updates + ?,
+           waiting_on = 'ci',
+           updated_at = ?
+       WHERE id = ? AND state = 'pending'`
+    )
+    .bind(headSha, countsAsBranchUpdate ? 1 : 0, now.toISOString(), intentId)
+    .run();
+}
+
+export async function settleMergeIntent(
+  database: D1Database,
+  intentId: number,
+  state: Exclude<MergeIntentState, "pending">,
+  lastError: string | null = null,
+  now = new Date()
+): Promise<void> {
+  assertPositiveSafeInteger(intentId, "Merge intent ID");
+
+  if (state !== "merged" && state !== "failed" && state !== "cancelled" && state !== "expired") {
+    throw new TypeError("Merge intent settle state is unsupported");
+  }
+
+  await database
+    .prepare(
+      `UPDATE merge_intents
+       SET state = ?,
+           last_error = ?,
+           updated_at = ?
+       WHERE id = ?`
+    )
+    .bind(state, lastError === null ? null : lastError.slice(0, 1000), now.toISOString(), intentId)
+    .run();
+}
+
+export async function cancelPendingMergeIntents(
+  database: D1Database,
+  maintainerId: number,
+  repoId?: number,
+  now = new Date()
+): Promise<number> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+
+  const result = repoId === undefined
+    ? await database
+        .prepare(
+          `UPDATE merge_intents
+           SET state = 'cancelled', updated_at = ?
+           WHERE maintainer_id = ? AND state = 'pending'`
+        )
+        .bind(now.toISOString(), maintainerId)
+        .run()
+    : await database
+        .prepare(
+          `UPDATE merge_intents
+           SET state = 'cancelled', updated_at = ?
+           WHERE maintainer_id = ? AND repo_id = ? AND state = 'pending'`
+        )
+        .bind(now.toISOString(), maintainerId, repoId)
+        .run();
+
+  return result.meta.changes;
+}
+
+/**
+ * Returns true when this notification should actually be sent. Suppresses an identical
+ * repeat for the same (repo, pr, marker) until the cooldown elapses, so MergeKeeper's own
+ * update-branch commit cannot make it spam itself over and over.
+ */
+export async function claimTelegramNotification(
+  database: D1Database,
+  maintainerId: number,
+  repoId: number,
+  prNumber: number,
+  marker: string,
+  fingerprint: string,
+  cooldownMs = DEFAULT_NOTIFICATION_COOLDOWN_MS,
+  now = new Date()
+): Promise<boolean> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+  assertPositiveSafeInteger(repoId, "Repository ID");
+  assertPositiveSafeInteger(prNumber, "Pull request number");
+  assertNonEmpty(marker, "Notification marker");
+  assertNonEmpty(fingerprint, "Notification fingerprint");
+
+  const nowIso = now.toISOString();
+  const cooldownBefore = new Date(now.getTime() - cooldownMs).toISOString();
+
+  const result = await database
+    .prepare(
+      `INSERT INTO telegram_notifications
+         (maintainer_id, repo_id, pr_number, marker, fingerprint, sent_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (repo_id, pr_number, marker) DO UPDATE SET
+         fingerprint = excluded.fingerprint,
+         sent_at = excluded.sent_at
+       WHERE telegram_notifications.fingerprint <> excluded.fingerprint
+          OR telegram_notifications.sent_at < ?`
+    )
+    .bind(maintainerId, repoId, prNumber, marker, fingerprint, nowIso, cooldownBefore)
+    .run();
+
+  if (result.meta.changes === 1) {
+    const pruneBefore = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString();
+    await database
+      .prepare(`DELETE FROM telegram_notifications WHERE sent_at < ?`)
+      .bind(pruneBefore)
+      .run();
+  }
+
+  return result.meta.changes === 1;
 }
 
 function assertPositiveSafeInteger(value: number, label: string): void {

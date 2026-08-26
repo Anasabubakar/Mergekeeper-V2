@@ -13,18 +13,32 @@ import {
   createGitHubPullRequestReview
 } from "../github/review-client.ts";
 import {
+  findPendingMergeIntent,
   findPullRequestControl,
   findPullRequestEventByNumber,
   findRepositoryByFullName,
+  settleMergeIntent,
   updatePullRequestStatus,
   type RepositoryRow
 } from "../db/operations.ts";
+import { kickPendingMergeIntents, recordMergeIntent } from "../review/merge-intent.ts";
 import {
   formatGitHubMergeComment,
   formatTelegramPreMergeStatus
 } from "../messages/templates.ts";
 import { sendTelegramMessage } from "./bot-api.ts";
 import type { PullRequestActionCommand } from "./pull-request-action-command.ts";
+
+export interface PullRequestActionResult {
+  outcome: "pull_request_action_completed" | "pull_request_action_blocked" | "pull_request_action_failed";
+  message: string;
+  /**
+   * Set when MergeKeeper deliberately postponed the merge (branch updating, or CI still
+   * running) and recorded a durable intent to finish it. Callers must treat this as
+   * "in progress", not "blocked" — notably by staying silent rather than escalating.
+   */
+  deferred?: true;
+}
 
 export async function handlePullRequestAction({
   command,
@@ -82,10 +96,7 @@ export async function executePullRequestAction({
   githubPrivateKey: string;
   fetcher?: typeof fetch;
   telegramFetcher?: typeof fetch;
-}): Promise<{
-  outcome: "pull_request_action_completed" | "pull_request_action_blocked" | "pull_request_action_failed";
-  message: string;
-}> {
+}): Promise<PullRequestActionResult> {
   const repository = await findRepositoryByFullName(database, maintainerId, command.repository);
 
   if (repository === null || repository.active !== 1) {
@@ -161,13 +172,14 @@ export async function executePullRequestAction({
       chatId,
       reviewOverride: command.reviewOverride === true,
       mergeMethod: command.mergeMethod,
+      batchStartedAtMs: command.batchStartedAtMs,
       fetcher,
       telegramFetcher
     });
     if (
       command.kind === "merge" &&
       mergeResult.outcome === "pull_request_action_blocked" &&
-      !mergeResult.message.startsWith("Merge deferred")
+      mergeResult.deferred !== true
     ) {
       await postBlockCommentBestEffort({
         owner: repository.owner,
@@ -201,6 +213,15 @@ export async function executePullRequestAction({
       });
     }
     const unbypassableNote = describeUnbypassableMergeFailure(detail);
+    if (command.kind === "merge") {
+      await settleMergeIntentIfUnbypassable({
+        database,
+        maintainerId,
+        repository,
+        pullRequestNumber: command.pullRequestNumber,
+        reason: detail
+      });
+    }
     return {
       outcome: "pull_request_action_failed",
       message: `Action failed - ${repository.full_name} PR #${command.pullRequestNumber}.${detail} No further action was taken.${unbypassableNote === null ? "" : `\n${unbypassableNote}`}`
@@ -219,6 +240,7 @@ async function handleMerge({
   chatId,
   reviewOverride,
   mergeMethod,
+  batchStartedAtMs,
   fetcher,
   telegramFetcher
 }: {
@@ -232,12 +254,10 @@ async function handleMerge({
   chatId: number;
   reviewOverride: boolean;
   mergeMethod?: "squash" | "merge";
+  batchStartedAtMs?: number;
   fetcher?: typeof fetch;
   telegramFetcher?: typeof fetch;
-}): Promise<{
-  outcome: "pull_request_action_completed" | "pull_request_action_blocked";
-  message: string;
-}> {
+}): Promise<PullRequestActionResult> {
   if (state.state !== "open") {
     return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} is ${state.state}.`);
   }
@@ -271,6 +291,24 @@ async function handleMerge({
     if (!reviewOverride) throw error;
   }
   if (!reviewOverride && ciState !== "passing") {
+    // CI still running is a wait, not a refusal: record the intent so the CI webhook
+    // finishes the merge. A red or absent build stays a hard block - retrying that is
+    // exactly the spin we are avoiding.
+    if (ciState === "pending") {
+      await recordMergeIntent({
+        database,
+        maintainerId,
+        repository,
+        pullRequestNumber,
+        chatId,
+        reviewOverride,
+        mergeMethod,
+        waitingOn: "ci",
+        headSha: state.headSha,
+        batchStartedAtMs
+      });
+      return deferred(`Merge deferred - ${repository.full_name} PR #${pullRequestNumber} CI is still running. I'll merge it as soon as CI reports.`);
+    }
     return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} CI is ${ciState}.`);
   }
   if (state.mergeable === false) {
@@ -285,6 +323,18 @@ async function handleMerge({
         token: installationToken,
         expectedHeadSha: state.headSha,
         fetcher
+      });
+      await recordMergeIntent({
+        database,
+        maintainerId,
+        repository,
+        pullRequestNumber,
+        chatId,
+        reviewOverride,
+        mergeMethod,
+        waitingOn: "branch_update",
+        headSha: state.headSha,
+        batchStartedAtMs
       });
       try {
         await upsertGitHubIssueComment({
@@ -303,7 +353,7 @@ async function handleMerge({
       } catch (error) {
         console.error(JSON.stringify({ log: "github_manual_branch_update_comment_failed", repository: repository.full_name, pullRequestNumber, message: error instanceof Error ? error.message : "unknown_error" }));
       }
-      return blocked(`Merge deferred - ${repository.full_name} PR #${pullRequestNumber} was out-of-date with its base branch. MergeKeeper requested an automatic update; it will re-review the new commit and resume the merge once CI passes.`);
+      return deferred(`Merge deferred - ${repository.full_name} PR #${pullRequestNumber} was out-of-date with its base branch. MergeKeeper requested an automatic update and will merge it once CI passes on the new commit.`);
     } catch (error) {
       return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} is out-of-date with its base branch, and the automatic update failed: ${error instanceof Error ? error.message : "unknown error"}`);
     }
@@ -356,10 +406,30 @@ async function handleMerge({
     fetcher
   });
   if (!merge.merged) {
+    await settleMergeIntentIfUnbypassable({ database, maintainerId, repository, pullRequestNumber, reason: merge.message });
     return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber}\n${merge.message}`);
   }
 
   await updatePullRequestStatus(database, maintainerId, repository.id, pullRequestNumber, "merged_by_maintainer");
+
+  // The merge advanced the base branch, so every other queued PR is now stale under a
+  // strict "branches must be up to date" ruleset. Refresh them here so their CI reruns
+  // and their own webhooks carry the queue forward without the maintainer re-asking.
+  const mergedIntent = await findPendingMergeIntent(database, maintainerId, repository.id, pullRequestNumber);
+  if (mergedIntent !== null) {
+    await settleMergeIntent(database, mergedIntent.id, "merged");
+  }
+  await kickPendingMergeIntents({
+    database,
+    maintainerId,
+    repository,
+    excludePrNumber: pullRequestNumber,
+    installationToken,
+    telegramToken: token,
+    chatIdFallback: chatId,
+    githubFetcher: fetcher,
+    telegramFetcher
+  });
   try {
     await upsertGitHubIssueComment({
       owner: repository.owner,
@@ -385,11 +455,48 @@ async function handleMerge({
   };
 }
 
-function blocked(message: string): {
-  outcome: "pull_request_action_blocked";
-  message: string;
-} {
+/**
+ * A ruleset or permissions rejection will fail identically on every retry, so the queued
+ * intent is settled rather than left pending for the next webhook to burn attempts on.
+ */
+async function settleMergeIntentIfUnbypassable({
+  database,
+  maintainerId,
+  repository,
+  pullRequestNumber,
+  reason
+}: {
+  database: D1Database;
+  maintainerId: number;
+  repository: RepositoryRow;
+  pullRequestNumber: number;
+  reason: string;
+}): Promise<void> {
+  if (describeUnbypassableMergeFailure(reason) === null) {
+    return;
+  }
+
+  try {
+    const intent = await findPendingMergeIntent(database, maintainerId, repository.id, pullRequestNumber);
+    if (intent !== null) {
+      await settleMergeIntent(database, intent.id, "failed", reason);
+    }
+  } catch (error) {
+    console.error(JSON.stringify({
+      log: "merge_intent_settle_failed",
+      repository: repository.full_name,
+      pullRequestNumber,
+      message: error instanceof Error ? error.message : "unknown_error"
+    }));
+  }
+}
+
+function blocked(message: string): PullRequestActionResult {
   return { outcome: "pull_request_action_blocked", message };
+}
+
+function deferred(message: string): PullRequestActionResult {
+  return { outcome: "pull_request_action_blocked", message, deferred: true };
 }
 
 async function postBlockCommentBestEffort(

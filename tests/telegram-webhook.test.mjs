@@ -480,6 +480,7 @@ test("updates one repository setting without overwriting the others", async () =
     "squash",
     "strict",
     "Require regression tests.",
+    null,
     7,
     repository.github_repository_id
   ]);

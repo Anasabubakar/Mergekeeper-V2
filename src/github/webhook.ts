@@ -1,23 +1,30 @@
 import { verifyGitHubWebhookSignature } from "./webhook-signature.ts";
 import { findActiveInstallationOwner } from "../db/onboarding.ts";
 import {
+  claimTelegramNotification,
   deactivateInstallationRepositories,
   findIssueControl,
   findIssueAssignment,
+  findPendingMergeIntent,
+  findPendingMergeIntentByHeadSha,
   findPullRequestControl,
   findPullRequestEvent,
   findPullRequestEventByHeadSha,
   findRepositoryByGitHubId,
   listAgentMemory,
+  recordMergeIntentBranchUpdate,
+  settleMergeIntent,
   synchronizeInstallationRepositories,
   upsertPullRequestEvent,
   upsertRepository,
   type InstallationRepositoryInput,
+  type MergeIntentRow,
   type PullRequestEventRow
 } from "../db/operations.ts";
 import { loadAiProviderConfig } from "../db/ai-provider.ts";
 import { determineAssignmentStatus } from "../review/assignment-status.ts";
 import {
+  fingerprintNotification,
   formatTelegramNewPr,
   formatTelegramOutOfScope,
   formatTelegramReviewOutcome
@@ -28,8 +35,11 @@ import {
   type PullRequestReviewResult
 } from "../review/llm-review.ts";
 import { evaluateMergeDecision, type MergeDecisionOutcome } from "../review/merge-decision.ts";
+import { kickPendingMergeIntents, recordMergeIntent } from "../review/merge-intent.ts";
+import { resumeMergeIntent } from "../review/merge-intent-resume.ts";
 import { sendTelegramMessage } from "../telegram/bot-api.ts";
 import { createGitHubInstallationToken } from "./app-auth.ts";
+import { isDependencyBotHandle } from "./dependency-bot.ts";
 import { getGitHubIssue, type GitHubIssue } from "./issue-client.ts";
 import { extractLinkedIssueNumbers } from "./linked-issues.ts";
 import { getGitHubPullRequestDiff, getGitHubPullRequestReviewContext } from "./pull-request-client.ts";
@@ -188,6 +198,29 @@ export async function handleGitHubWebhook(
       console.error(
         JSON.stringify({
           log: "github_pull_request_processing_failed",
+          delivery,
+          message: error instanceof Error ? error.message : "unknown_error"
+        })
+      );
+    });
+
+    if (dependencies.waitUntil === undefined) {
+      await processing;
+    } else {
+      dependencies.waitUntil(processing);
+    }
+  }
+
+  if (handled && event === "pull_request" && payload.action === "closed") {
+    const processing = handlePullRequestClosedEvent(
+      payload,
+      env,
+      dependencies.githubFetcher,
+      dependencies.telegramFetcher
+    ).catch((error: unknown) => {
+      console.error(
+        JSON.stringify({
+          log: "github_pull_request_closed_processing_failed",
           delivery,
           message: error instanceof Error ? error.message : "unknown_error"
         })
@@ -398,14 +431,41 @@ async function handleCiEvent(
     return;
   }
 
+  // A queued merge outranks the review-status gate: the maintainer already decided, so a
+  // PR parked at missing_linked_issue must still be finished when its CI goes green.
+  let intent: MergeIntentRow | null = null;
+  for (const candidate of getCiPullRequestNumbers(event, payload)) {
+    intent = await findPendingMergeIntent(
+      env.DB,
+      installationOwner.maintainerId,
+      repositoryRow.id,
+      candidate
+    );
+    if (intent !== null) {
+      break;
+    }
+  }
+
+  if (intent === null) {
+    // Fork PRs and `status` events carry no pull_requests[], so fall back to the head SHA
+    // persisted when the branch was last updated.
+    intent = await findPendingMergeIntentByHeadSha(
+      env.DB,
+      installationOwner.maintainerId,
+      repositoryRow.id,
+      headSha
+    );
+  }
+
   const pullRequest = await findPullRequestEventByHeadSha(
     env.DB,
     installationOwner.maintainerId,
     repositoryRow.id,
     headSha
   );
+  const hasAutomaticPath = pullRequest !== null && pullRequest.status === "awaiting_ci";
 
-  if (pullRequest === null || pullRequest.status !== "awaiting_ci") {
+  if (intent === null && !hasAutomaticPath) {
     return;
   }
 
@@ -419,24 +479,38 @@ async function handleCiEvent(
   }
 
   try {
-    const installationToken = await createGitHubInstallationToken({
-      appId: env.GITHUB_APP_ID,
-      installationId,
-      privateKey: env.GITHUB_APP_PRIVATE_KEY,
-      fetcher: githubFetcher
-    });
-    await evaluateMergeDecision({
-      database: env.DB,
-      maintainerId: installationOwner.maintainerId,
-      repository: repositoryRow,
-      pullRequest,
-      deliveryId: delivery,
-      installationToken: installationToken.token,
-      telegramUserId: installationOwner.telegramUserId,
-      telegramToken: env.TELEGRAM_BOT_TOKEN,
-      githubFetcher,
-      telegramFetcher
-    });
+    if (intent !== null) {
+      await resumeMergeIntent({
+        database: env.DB,
+        maintainerId: installationOwner.maintainerId,
+        repository: repositoryRow,
+        intent,
+        telegramToken: env.TELEGRAM_BOT_TOKEN,
+        githubAppId: env.GITHUB_APP_ID,
+        githubPrivateKey: env.GITHUB_APP_PRIVATE_KEY,
+        githubFetcher,
+        telegramFetcher
+      });
+    } else if (pullRequest !== null) {
+      const installationToken = await createGitHubInstallationToken({
+        appId: env.GITHUB_APP_ID,
+        installationId,
+        privateKey: env.GITHUB_APP_PRIVATE_KEY,
+        fetcher: githubFetcher
+      });
+      await evaluateMergeDecision({
+        database: env.DB,
+        maintainerId: installationOwner.maintainerId,
+        repository: repositoryRow,
+        pullRequest,
+        deliveryId: delivery,
+        installationToken: installationToken.token,
+        telegramUserId: installationOwner.telegramUserId,
+        telegramToken: env.TELEGRAM_BOT_TOKEN,
+        githubFetcher,
+        telegramFetcher
+      });
+    }
     await completeDelivery(env.KV, deliveryKey);
   } catch (error) {
     if (env.KV !== undefined) {
@@ -445,6 +519,109 @@ async function handleCiEvent(
 
     throw error;
   }
+}
+
+/**
+ * A merge performed outside MergeKeeper (a maintainer clicking Merge, say) moves the base
+ * branch just the same, so the queue has to be refreshed from here too. Kept separate from
+ * REVIEWABLE_PULL_REQUEST_ACTIONS so closing a PR never triggers a full LLM review.
+ */
+async function handlePullRequestClosedEvent(
+  payload: Record<string, unknown>,
+  env: GitHubWebhookEnv,
+  githubFetcher?: typeof fetch,
+  telegramFetcher?: typeof fetch
+): Promise<void> {
+  if (
+    env.DB === undefined ||
+    env.GITHUB_APP_ID === undefined ||
+    env.GITHUB_APP_PRIVATE_KEY === undefined ||
+    env.TELEGRAM_BOT_TOKEN === undefined
+  ) {
+    return;
+  }
+
+  const pullRequest = isRecord(payload.pull_request) ? payload.pull_request : null;
+  const repository = isRecord(payload.repository) ? payload.repository : null;
+  const installation = isRecord(payload.installation) ? payload.installation : null;
+  const repositoryId = numberValue(repository?.id);
+  const installationId = numberValue(installation?.id);
+  const pullRequestNumber = numberValue(pullRequest?.number);
+  const merged = pullRequest?.merged === true;
+
+  if (repositoryId === null || installationId === null || pullRequestNumber === null) {
+    return;
+  }
+
+  const installationOwner = await findActiveInstallationOwner(env.DB, installationId);
+  if (installationOwner === null) {
+    return;
+  }
+
+  const repositoryRow = await findRepositoryByGitHubId(
+    env.DB,
+    installationOwner.maintainerId,
+    repositoryId
+  );
+  if (repositoryRow === null) {
+    return;
+  }
+
+  const intent = await findPendingMergeIntent(
+    env.DB,
+    installationOwner.maintainerId,
+    repositoryRow.id,
+    pullRequestNumber
+  );
+  if (intent !== null) {
+    await settleMergeIntent(
+      env.DB,
+      intent.id,
+      merged ? "merged" : "cancelled",
+      merged ? null : "Pull request was closed without merging."
+    );
+  }
+
+  if (!merged) {
+    return;
+  }
+
+  const installationToken = await createGitHubInstallationToken({
+    appId: env.GITHUB_APP_ID,
+    installationId,
+    privateKey: env.GITHUB_APP_PRIVATE_KEY,
+    fetcher: githubFetcher
+  });
+  await kickPendingMergeIntents({
+    database: env.DB,
+    maintainerId: installationOwner.maintainerId,
+    repository: repositoryRow,
+    excludePrNumber: pullRequestNumber,
+    installationToken: installationToken.token,
+    telegramToken: env.TELEGRAM_BOT_TOKEN,
+    chatIdFallback: installationOwner.telegramUserId,
+    githubFetcher,
+    telegramFetcher
+  });
+}
+
+/**
+ * check_run, check_suite and workflow_run all name the PRs they belong to, which is far
+ * more reliable than matching a head SHA against a column that may never have been set.
+ */
+function getCiPullRequestNumbers(
+  event: (typeof CI_EVENTS)[number],
+  payload: Record<string, unknown>
+): number[] {
+  const container = isRecord(payload[event]) ? payload[event] : null;
+
+  if (container === null || !Array.isArray(container.pull_requests)) {
+    return [];
+  }
+
+  return container.pull_requests
+    .map((item) => numberValue(isRecord(item) ? item.number : null))
+    .filter((value): value is number => value !== null);
 }
 
 async function handlePullRequestEvent(
@@ -528,6 +705,18 @@ async function handlePullRequestEvent(
       fullName
     });
 
+    // Our own update-branch commit arrives here as a synchronize. Recording the new SHA is
+    // what lets the CI webhook find this intent when the payload carries no PR numbers.
+    const pendingIntent = await findPendingMergeIntent(
+      env.DB,
+      installationOwner.maintainerId,
+      repositoryRow.id,
+      pullRequestNumber
+    );
+    if (pendingIntent !== null && headSha !== null && pendingIntent.last_head_sha !== headSha) {
+      await recordMergeIntentBranchUpdate(env.DB, pendingIntent.id, headSha, false);
+    }
+
     if (linkedIssueNumbers.length === 0) {
       await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
         pullRequestId,
@@ -537,22 +726,63 @@ async function handlePullRequestEvent(
         status: "missing_linked_issue",
         scopeCheckResult: "needs_maintainer_decision",
         reviewSummary: "No linked issue was found in the pull request description.",
+        // Persisted so CI events can find this row by SHA; leaving it NULL is why these
+        // PRs used to be unreachable from the CI webhook entirely.
+        lastReviewedHeadSha: headSha,
         lastDeliveryId: delivery
       });
-      await sendTelegramMessage({
-        token: env.TELEGRAM_BOT_TOKEN,
-        chatId: installationOwner.telegramUserId,
-        text:
-          "\u26a0\ufe0f Missing issue \u2014 " +
-          fullName +
-          " #" +
-          pullRequestNumber +
-          "\nOpened by: " +
-          openerHandle +
-          "\nNo linked issue found. The PR remains open and no review or merge action was taken." +
-          "\nWhat should I do? Link an issue on GitHub, or reply with a hold, comment, or explicit merge-override instruction.",
-        fetcher: telegramFetcher
-      });
+
+      const dependencyBot = isDependencyBotHandle(openerHandle);
+
+      // Standing per-repo policy: dependency bumps never link an issue, so asking every
+      // time is pure noise once the maintainer has opted this repository in.
+      if (dependencyBot && repositoryRow.dependency_bot_auto === 1) {
+        await recordMergeIntent({
+          database: env.DB,
+          maintainerId: installationOwner.maintainerId,
+          repository: repositoryRow,
+          pullRequestNumber,
+          githubPullRequestId: pullRequestId,
+          chatId: installationOwner.telegramUserId,
+          reviewOverride: true,
+          mergeMethod: repositoryRow.merge_method,
+          waitingOn: "ci",
+          headSha
+        });
+        await completeDelivery(env.KV, deliveryKey);
+        return;
+      }
+
+      const escalation =
+        "\u26a0\ufe0f Missing issue \u2014 " +
+        fullName +
+        " #" +
+        pullRequestNumber +
+        "\nOpened by: " +
+        openerHandle +
+        "\nNo linked issue found. The PR remains open and no review or merge action was taken." +
+        "\nWhat should I do? Link an issue on GitHub, or reply with a hold, comment, or explicit merge-override instruction." +
+        (dependencyBot ? "\nTip: /repo \u2192 dependency PRs: auto lets me merge these on green CI without asking." : "");
+
+      // Already queued means the maintainer has answered this; and MergeKeeper's own
+      // update-branch commit fires a synchronize, so an un-deduped send spams itself.
+      const shouldNotify = pendingIntent === null && await claimTelegramNotification(
+        env.DB,
+        installationOwner.maintainerId,
+        repositoryRow.id,
+        pullRequestNumber,
+        "missing_linked_issue",
+        fingerprintNotification(escalation)
+      );
+
+      if (shouldNotify) {
+        await sendTelegramMessage({
+          token: env.TELEGRAM_BOT_TOKEN,
+          chatId: installationOwner.telegramUserId,
+          text: escalation,
+          fetcher: telegramFetcher
+        });
+      }
       await completeDelivery(env.KV, deliveryKey);
       return;
     }

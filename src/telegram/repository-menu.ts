@@ -25,6 +25,7 @@ type RepositoryMenuAction =
   | "strictness"
   | "guidance_set"
   | "guidance_clear"
+  | "depbot"
   | "guidance_cancel";
 
 export async function sendTelegramHelp({
@@ -258,6 +259,8 @@ export async function handleRepositoryMenuCallback({
     config.mergeMethod = config.mergeMethod === "squash" ? "merge" : "squash";
   } else if (selection.action === "strictness") {
     config.reviewStrictness = config.reviewStrictness === "standard" ? "strict" : "standard";
+  } else if (selection.action === "depbot") {
+    config.dependencyBotAuto = !config.dependencyBotAuto;
   } else {
     config.customGuidance = null;
     await clearTelegramInputSession(database, maintainerId);
@@ -362,6 +365,7 @@ function repositoryView(repository: RepositoryRow): {
       `Merge: ${repository.merge_permission === 1 ? "on" : "off"}`,
       `Method: ${repository.merge_method}`,
       `Strictness: ${repository.review_strictness ?? "standard"}`,
+      `Dependency PRs: ${repository.dependency_bot_auto === 1 ? "auto-merge on green CI" : "ask me"}`,
       `Guidance: ${guidance}`
     ].join("\n"),
     replyMarkup: {
@@ -378,6 +382,10 @@ function repositoryView(repository: RepositoryRow): {
           text: `Strictness: ${capitalize(repository.review_strictness ?? "standard")}`,
           callback_data: `${CALLBACK_PREFIX}r:${repository.id}:strictness`
         }],
+        [{
+          text: `Dependency PRs: ${repository.dependency_bot_auto === 1 ? "Auto" : "Ask"}`,
+          callback_data: `${CALLBACK_PREFIX}r:${repository.id}:depbot`
+        }],
         [
           { text: "Set guidance", callback_data: `${CALLBACK_PREFIX}r:${repository.id}:guidance_set` },
           { text: "Clear guidance", callback_data: `${CALLBACK_PREFIX}r:${repository.id}:guidance_clear` }
@@ -393,7 +401,8 @@ function repositoryConfig(repository: RepositoryRow) {
     mergePermission: repository.merge_permission === 1,
     mergeMethod: repository.merge_method,
     reviewStrictness: repository.review_strictness ?? "standard",
-    customGuidance: repository.custom_guidance
+    customGuidance: repository.custom_guidance,
+    dependencyBotAuto: repository.dependency_bot_auto === 1
   };
 }
 
@@ -417,7 +426,7 @@ function parseRepositorySelection(data: string): {
   repositoryId: number;
   action: RepositoryMenuAction;
 } | null {
-  const match = /^mk:r:(\d{1,15}):(show|merge|method|strictness|guidance_set|guidance_clear|guidance_cancel)$/.exec(data);
+  const match = /^mk:r:(\d{1,15}):(show|merge|method|strictness|depbot|guidance_set|guidance_clear|guidance_cancel)$/.exec(data);
 
   if (match === null) {
     return null;

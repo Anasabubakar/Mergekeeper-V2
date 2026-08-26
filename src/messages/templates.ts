@@ -128,6 +128,67 @@ export function formatTelegramOutOfScope(input: {
   ].join("\n");
 }
 
+export function formatTelegramMergeQueued(input: {
+  repository: string;
+  queued: number[];
+  branchUpdated: number[];
+}): string {
+  const lines = [
+    "Queued " + input.queued.length + " PR" + (input.queued.length === 1 ? "" : "s") +
+      " — " + singleLine(input.repository),
+    input.queued.map((pullRequestNumber) => "#" + pullRequestNumber).join(", ")
+  ];
+
+  if (input.branchUpdated.length > 0) {
+    lines.push(
+      input.branchUpdated.length === input.queued.length
+        ? "All were out-of-date with the base branch; I updated their branches."
+        : input.branchUpdated.map((pullRequestNumber) => "#" + pullRequestNumber).join(", ") +
+            " were out-of-date; I updated their branches."
+    );
+  }
+
+  lines.push("I'll merge each one as its CI passes — no further action needed.");
+  return lines.join("\n");
+}
+
+export function formatTelegramMergeQueueSummary(input: {
+  repository: string;
+  merged: number[];
+  failed: number[];
+  cancelled: number[];
+}): string {
+  const lines = ["Queue complete — " + singleLine(input.repository)];
+
+  if (input.merged.length > 0) {
+    lines.push("✅ Merged: " + input.merged.map((number) => "#" + number).join(", "));
+  }
+  if (input.failed.length > 0) {
+    lines.push("❌ Failed: " + input.failed.map((number) => "#" + number).join(", "));
+  }
+  if (input.cancelled.length > 0) {
+    lines.push("⚠️ Stopped: " + input.cancelled.map((number) => "#" + number).join(", "));
+  }
+
+  return lines.join("\n");
+}
+
+/**
+ * Stable, synchronous content hash used to suppress identical repeat notifications.
+ * FNV-1a rather than crypto.subtle so callers stay synchronous; collision risk is
+ * irrelevant here because a false match only skips one duplicate message.
+ */
+export function fingerprintNotification(value: string): string {
+  let hash = 0x811c9dc5;
+
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+
+  return hash.toString(16).padStart(8, "0");
+}
+
 function singleLine(value: string): string {
   return value.replace(/[\r\n\t ]+/g, " ").trim();
 }

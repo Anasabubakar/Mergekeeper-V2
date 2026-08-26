@@ -400,6 +400,107 @@ test("persists and alerts when a new PR has no linked issue", async () => {
   assert.equal(kv.values.get("github:delivery:delivery-123"), "completed");
 });
 
+test("does not re-escalate a missing issue once the merge is already queued", async () => {
+  // MergeKeeper's own update-branch commit arrives back as a synchronize; without this
+  // suppression it escalated to Telegram again on every one of them.
+  const database = createDatabase(
+    [
+      { maintainer_id: 7, telegram_user_id: 812345678, github_installation_id: 222333444 },
+      { id: 19 },
+      { id: 23 }
+    ],
+    [],
+    [pendingMergeIntent()]
+  );
+  let telegramCalls = 0;
+  const noIssuePayload = JSON.stringify({
+    action: "synchronize",
+    installation: { id: 222333444 },
+    repository: {
+      id: 987654,
+      full_name: "example-org/example-repo",
+      name: "example-repo",
+      owner: { login: "example-org" }
+    },
+    pull_request: {
+      id: 777888,
+      number: 73,
+      title: "Bump a dependency",
+      body: "No issue reference here.",
+      base: { ref: "main" },
+      head: { sha: "abc123" },
+      user: { id: 12345, login: "dependabot[bot]" }
+    }
+  });
+
+  await handleGitHubWebhook(
+    createRequest(noIssuePayload),
+    {
+      DB: database,
+      GITHUB_WEBHOOK_SECRET: secret,
+      KV: createKv(),
+      TELEGRAM_BOT_TOKEN: "1234567890:telegram-test-token"
+    },
+    {
+      telegramFetcher: async () => {
+        telegramCalls += 1;
+        return Response.json({ ok: true, result: { message_id: 81 } });
+      }
+    }
+  );
+
+  assert.equal(telegramCalls, 0);
+});
+
+test("auto-queues dependency-bot PRs when the repository opts in", async () => {
+  const database = createDatabase([
+    { maintainer_id: 7, telegram_user_id: 812345678, github_installation_id: 222333444 },
+    { ...repositoryRow(), dependency_bot_auto: 1 },
+    { id: 23 }
+  ]);
+  let telegramCalls = 0;
+
+  await handleGitHubWebhook(
+    createRequest(JSON.stringify({
+      action: "opened",
+      installation: { id: 222333444 },
+      repository: {
+        id: 987654,
+        full_name: "example-org/example-repo",
+        name: "example-repo",
+        owner: { login: "example-org" }
+      },
+      pull_request: {
+        id: 777888,
+        number: 73,
+        title: "Bump a dependency",
+        body: "No issue reference here.",
+        base: { ref: "main" },
+        head: { sha: "abc123" },
+        user: { id: 12345, login: "dependabot[bot]" }
+      }
+    })),
+    {
+      DB: database,
+      GITHUB_WEBHOOK_SECRET: secret,
+      KV: createKv(),
+      TELEGRAM_BOT_TOKEN: "1234567890:telegram-test-token"
+    },
+    {
+      telegramFetcher: async () => {
+        telegramCalls += 1;
+        return Response.json({ ok: true, result: { message_id: 81 } });
+      }
+    }
+  );
+
+  assert.equal(telegramCalls, 0);
+  assert.equal(
+    database.statements.some((statement) => statement.sql.includes("INSERT INTO merge_intents")),
+    true
+  );
+});
+
 test("validates one linked issue, persists assignment state, and sends the new-PR notice", async () => {
   const encryptedProviderKey = await encryptProviderApiKey("sk-test-provider-key", {
     maintainerId: 7,
@@ -630,6 +731,97 @@ test("re-reviews a PR on synchronize when its head SHA changed", async () => {
   assert.equal(reviewInsert.bindings[13], "def456");
   assert.equal(reviewInsert.bindings[14], "sync-delivery-456");
   assert.equal(kv.values.get("github:delivery:sync-delivery-456"), "completed");
+});
+
+test("merges a queued PR when CI passes even though it never had a linked issue", async () => {
+  // The dependabot failure: status stays missing_linked_issue forever, so the old
+  // `status === "awaiting_ci"` gate meant CI could never wake these PRs.
+  const database = createDatabase(
+    [
+      { maintainer_id: 7, telegram_user_id: 812345678, github_installation_id: 222333444 },
+      repositoryRow({ mergePermission: 1 }),
+      null, // findPullRequestEventByHeadSha - no reviewed row exists for this SHA
+      null, // isTelegramBatchCancelled
+      null, // findPullRequestControl - no hold
+      repositoryRow({ mergePermission: 1 }), // findRepositoryByFullName inside the merge
+      { ...reviewedPullRequestEvent(), status: "missing_linked_issue", linked_issue_number: null }
+    ],
+    [],
+    [pendingMergeIntent()]
+  );
+  const kv = createKv();
+  const githubRequests = [];
+  let background;
+
+  const response = await handleGitHubWebhook(
+    createRequest(
+      JSON.stringify({
+        action: "completed",
+        installation: { id: 222333444 },
+        repository: {
+          id: 987654,
+          full_name: "example-org/example-repo",
+          name: "example-repo",
+          owner: { login: "example-org" }
+        },
+        check_run: { head_sha: "abc123", pull_requests: [{ number: 73 }] }
+      }),
+      { "x-github-delivery": "ci-intent-1", "x-github-event": "check_run" }
+    ),
+    {
+      DB: database,
+      GITHUB_APP_ID: "4355710",
+      GITHUB_APP_PRIVATE_KEY: privateKey,
+      GITHUB_WEBHOOK_SECRET: secret,
+      KV: kv,
+      TELEGRAM_BOT_TOKEN: "1234567890:telegram-test-token"
+    },
+    {
+      githubFetcher: async (input, init) => {
+        const request = new Request(input, init);
+        githubRequests.push(request);
+
+        if (request.url.endsWith("/access_tokens")) {
+          return Response.json({ token: "ghs_example-installation-token", expires_at: "2026-08-16T13:00:00Z" }, { status: 201 });
+        }
+        if (request.url.endsWith("/pulls/73")) {
+          return Response.json({
+            state: "open",
+            draft: false,
+            head: { sha: "abc123" },
+            base: { ref: "main" },
+            mergeable: true,
+            mergeable_state: "clean"
+          });
+        }
+        if (request.url.includes("/check-runs")) {
+          return Response.json({ total_count: 1, check_runs: [{ status: "completed", conclusion: "success" }] });
+        }
+        if (request.url.includes("/status?")) {
+          return Response.json({ state: "success", total_count: 0, statuses: [] });
+        }
+        if (request.url.endsWith("/reviews")) {
+          return Response.json({ id: 1, state: "APPROVED", html_url: "https://github.com/x/y/pull/73" });
+        }
+        if (request.url.endsWith("/merge")) {
+          return Response.json({ merged: true, message: "Pull Request successfully merged", sha: "merge1" });
+        }
+        if (request.url.includes("/comments?per_page=100")) return Response.json([]);
+        if (request.url.includes("/comments")) {
+          return Response.json({ id: 1, html_url: "https://github.com/x/y/pull/73#issuecomment-1" });
+        }
+        throw new Error("Unexpected GitHub request: " + request.url);
+      },
+      telegramFetcher: async () => Response.json({ ok: true, result: { message_id: 1 } }),
+      waitUntil: (promise) => {
+        background = promise;
+      }
+    }
+  );
+
+  assert.equal(response.status, 202);
+  await background;
+  assert.equal(githubRequests.some((request) => request.url.endsWith("/merge")), true);
 });
 
 test("merges a reviewed PR when a check-run webhook confirms passing CI", async () => {
@@ -1244,6 +1436,30 @@ function repositoryRow({ mergePermission = 0 } = {}) {
   };
 }
 
+function pendingMergeIntent(overrides = {}) {
+  return {
+    id: 11,
+    maintainer_id: 7,
+    repo_id: 19,
+    pr_number: 73,
+    github_pull_request_id: 777888,
+    review_override: 1,
+    merge_method: "squash",
+    state: "pending",
+    waiting_on: "ci",
+    attempts: 0,
+    branch_updates: 0,
+    last_head_sha: "abc123",
+    last_error: null,
+    chat_id: 812345678,
+    batch_started_at_ms: 0,
+    requested_at: "2026-08-26T11:00:00.000Z",
+    expires_at: "2099-01-01T00:00:00.000Z",
+    updated_at: "2026-08-26T11:00:00.000Z",
+    ...overrides
+  };
+}
+
 function reviewedPullRequestEvent() {
   return {
     id: 23,
@@ -1267,7 +1483,7 @@ function reviewedPullRequestEvent() {
   };
 }
 
-function createDatabase(firstResults, allResults = []) {
+function createDatabase(firstResults, allResults = [], mergeIntents = []) {
   const database = {
     statements: [],
     batches: [],
@@ -1280,6 +1496,11 @@ function createDatabase(firstResults, allResults = []) {
           return this;
         },
         async first() {
+          // Merge-intent lookups are answered by SQL shape rather than from the positional
+          // queue, so adding one does not shift every fixture in this file.
+          if (sql.includes("FROM merge_intents")) {
+            return mergeIntents.shift() ?? null;
+          }
           return firstResults.shift() ?? null;
         },
         async run() {

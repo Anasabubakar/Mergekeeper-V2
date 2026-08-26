@@ -1,11 +1,14 @@
 import {
   claimPullRequestDecision,
   completePullRequestDecision,
+  findPendingMergeIntent,
   findPullRequestControl,
+  settleMergeIntent,
   updatePullRequestCiStatus,
   type PullRequestEventRow,
   type RepositoryRow
 } from "../db/operations.ts";
+import { kickPendingMergeIntents, recordMergeIntent } from "./merge-intent.ts";
 import { getGitHubCiStatus, type GitHubCiState } from "../github/ci-client.ts";
 import {
   getGitHubPullRequestState,
@@ -167,10 +170,13 @@ export async function evaluateMergeDecision({
 
   if (current.mergeableState === "behind") {
     return await updateBehindBranch({
+      database,
+      maintainerId,
       repository,
       pullRequest,
       headSha,
       installationToken,
+      telegramUserId,
       githubFetcher
     });
   }
@@ -310,6 +316,23 @@ export async function evaluateMergeDecision({
       pullRequest.github_pull_request_id,
       "merged"
     );
+
+    const mergedIntent = await findPendingMergeIntent(database, maintainerId, repository.id, pullRequest.pr_number);
+    if (mergedIntent !== null) {
+      await settleMergeIntent(database, mergedIntent.id, "merged");
+    }
+    // This merge moved the base branch, so anything else queued here is now stale.
+    await kickPendingMergeIntents({
+      database,
+      maintainerId,
+      repository,
+      excludePrNumber: pullRequest.pr_number,
+      installationToken,
+      telegramToken,
+      chatIdFallback: telegramUserId,
+      githubFetcher,
+      telegramFetcher
+    });
 
     try {
       await upsertGitHubIssueComment({
@@ -483,16 +506,22 @@ async function readPullRequestStateOrFallback({
 }
 
 async function updateBehindBranch({
+  database,
+  maintainerId,
   repository,
   pullRequest,
   headSha,
   installationToken,
+  telegramUserId,
   githubFetcher
 }: {
+  database: D1Database;
+  maintainerId: number;
   repository: RepositoryRow;
   pullRequest: PullRequestEventRow;
   headSha: string;
   installationToken: string;
+  telegramUserId: number;
   githubFetcher?: typeof fetch;
 }): Promise<MergeDecisionOutcome> {
   try {
@@ -503,6 +532,21 @@ async function updateBehindBranch({
       token: installationToken,
       expectedHeadSha: headSha,
       fetcher: githubFetcher
+    });
+
+    // Queue it durably so the CI run this update triggers can finish the merge, rather
+    // than relying on the review status still being re-derivable when that webhook lands.
+    await recordMergeIntent({
+      database,
+      maintainerId,
+      repository,
+      pullRequestNumber: pullRequest.pr_number,
+      githubPullRequestId: pullRequest.github_pull_request_id,
+      chatId: telegramUserId,
+      reviewOverride: false,
+      mergeMethod: repository.merge_method,
+      waitingOn: "branch_update",
+      headSha
     });
 
     await upsertGitHubIssueComment({

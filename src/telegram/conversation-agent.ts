@@ -19,9 +19,10 @@ import { sendTelegramMessage, sendTelegramTypingAction } from "./bot-api.ts";
 import { executePullRequestAction } from "./pull-request-action.ts";
 import { reviewPullRequestOnDemand } from "../github/webhook.ts";
 import { createGitHubInstallationToken } from "../github/app-auth.ts";
+import { isDependencyBotHandle } from "../github/dependency-bot.ts";
 import { listGitHubOpenPullRequests } from "../github/pull-request-client.ts";
 import { extractProviderText } from "../ai/provider-response.ts";
-import { formatTelegramPrResult } from "../messages/templates.ts";
+import { formatTelegramMergeQueued, formatTelegramPrResult } from "../messages/templates.ts";
 
 const MAX_RESPONSE_BYTES = 512 * 1024;
 const MAX_REPLY_LENGTH = 4000;
@@ -427,6 +428,7 @@ async function applyActions({
       summaries.push(summary);
     } else if (action.kind === "merge_batch" || action.kind === "merge_all_open") {
       const results: string[] = [];
+      const queued: number[] = [];
       const batchStartedAt = new Date();
       let stoppedByMaintainer = false;
       let pullRequestNumbers = action.kind === "merge_batch" ? action.pullRequestNumbers : [];
@@ -519,6 +521,7 @@ async function applyActions({
               kind: "merge",
               repository: repository.full_name,
               pullRequestNumber,
+              batchStartedAtMs: batchStartedAt.getTime(),
               ...(itemReviewOverride ? { reviewOverride: true } : {}),
               ...(action.mergeMethod === undefined ? {} : { mergeMethod: action.mergeMethod })
             },
@@ -531,15 +534,32 @@ async function applyActions({
             fetcher: githubFetcher,
             telegramFetcher
           });
+
+          // A deferred item is queued, not finished: report it as such and let the CI
+          // webhook close it out, instead of dumping the full deferral text per PR.
+          if (result.deferred === true) {
+            queued.push(pullRequestNumber);
+            continue;
+          }
+
           const mergedEvent = await findPullRequestEventByNumber(database, maintainerId, repository.id, pullRequestNumber);
           results.push(formatTelegramPrResult({ repository: repository.full_name, pullRequestNumber, status: result.outcome === "pull_request_action_completed" ? "merged_by_maintainer" : mergedEvent?.status ?? "needs_maintainer_decision", reviewSummary: mergedEvent?.review_summary, action: result.message }));
         } catch (error) {
           results.push(formatTelegramPrResult({ repository: repository.full_name, pullRequestNumber, status: "review_failed", action: `Batch item failed - ${error instanceof Error ? error.message : "unknown error"}. Review the PR comment for next steps.` }));
         }
       }
-      const batchBody = results.length === 0 ? "No open pull requests were found." : results.join("\n\n");
+      const batchBody = results.length === 0 && queued.length === 0
+        ? "No open pull requests were found."
+        : results.join("\n\n");
+      const queuedNote = queued.length === 0
+        ? ""
+        : (results.length === 0 ? "" : "\n\n") + formatTelegramMergeQueued({
+            repository: repository.full_name,
+            queued,
+            branchUpdated: queued
+          });
       const stoppedNote = stoppedByMaintainer ? "\n\nBatch stopped by maintainer request." : "";
-      summaries.push(`Batch merge results \u2014 ${repository.full_name}\n\n${batchBody}${stoppedNote}${openPullRequestLimitNote === null ? "" : `\n\n${openPullRequestLimitNote}`}`);
+      summaries.push(`Batch merge results \u2014 ${repository.full_name}\n\n${batchBody}${queuedNote}${stoppedNote}${openPullRequestLimitNote === null ? "" : `\n\n${openPullRequestLimitNote}`}`);
     } else {
       const storedEvent = action.kind === "merge"
         ? await findPullRequestEventByNumber(database, maintainerId, repository.id, action.pullRequestNumber)
@@ -554,6 +574,7 @@ async function applyActions({
               kind: action.kind,
               repository: repository.full_name,
               pullRequestNumber: action.pullRequestNumber,
+              ...(action.kind === "merge" ? { batchStartedAtMs: Date.now() } : {}),
               ...(action.kind === "merge" && mergeReviewOverride ? { reviewOverride: true } : {}),
               ...(action.kind === "merge" && action.mergeMethod !== undefined ? { mergeMethod: action.mergeMethod } : {})
             },
@@ -705,7 +726,7 @@ export function shouldOverrideDependencyBotMissingIssue(
   mergeMethod?: "squash" | "merge"
 ): boolean {
   if (mergeMethod !== "squash" || event?.status !== "missing_linked_issue") return false;
-  return /^(?:dependabot|renovate)(?:\[bot\])?$/i.test(event.opener_handle?.trim() ?? "");
+  return isDependencyBotHandle(event.opener_handle);
 }
 
 export function parseDeterministicBatchCommand(text: string, contextText?: string | null, repositories: Awaited<ReturnType<typeof listActiveRepositories>> = [], reviewOverride = false): ConversationResult | null {

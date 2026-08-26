@@ -5,6 +5,8 @@ export type PullRequestActionCommand =
       pullRequestNumber: number;
       reviewOverride?: boolean;
       mergeMethod?: "squash" | "merge";
+      /** Start of the Telegram batch this merge belongs to, so a later /stop can cancel it. */
+      batchStartedAtMs?: number;
     }
   | {
       kind: "comment";

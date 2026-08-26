@@ -56,8 +56,14 @@ test("a manual merge override updates an out-of-date branch instead of failing",
   });
 
   assert.equal(result.outcome, "pull_request_action_blocked");
+  assert.equal(result.deferred, true);
   assert.match(result.message, /Merge deferred/);
   assert.match(result.message, /out-of-date with its base branch/);
+  // The durable half: without this row nothing would ever come back to finish the merge.
+  assert.equal(
+    database.statements.some((statement) => statement.sql.includes("INSERT INTO merge_intents")),
+    true
+  );
   assert.equal(requests.some((request) => request.url.endsWith("/merge")), false);
   const updateRequest = requests.find((request) => request.url.endsWith("/update-branch"));
   assert.equal(updateRequest.method, "PUT");

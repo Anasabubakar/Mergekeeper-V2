@@ -20,6 +20,7 @@ import {
   upsertPullRequestHold,
   upsertIssueAssignment,
   claimTelegramUpdate,
+  cancelPendingMergeIntents,
   cancelTelegramBatch,
   type RepositoryRow
 } from "../db/operations.ts";
@@ -231,10 +232,12 @@ export async function handleTelegramWebhook(
 
     if (metadata.text !== null && isStopBatchRequest(metadata.text)) {
       await cancelTelegramBatch(env.DB, maintainer.id, now);
+      const droppedIntents = await cancelPendingMergeIntents(env.DB, maintainer.id, undefined, now);
       await sendTelegramMessage({
         token: env.TELEGRAM_BOT_TOKEN,
         chatId: metadata.chatId,
-        text: "Stopping the active batch. The PR currently being reviewed may finish, but no additional PRs will be started.",
+        text: "Stopping the active batch. The PR currently being reviewed may finish, but no additional PRs will be started." +
+          (droppedIntents === 0 ? "" : `\nDropped ${droppedIntents} queued merge${droppedIntents === 1 ? "" : "s"} waiting on CI.`),
         fetcher: dependencies.telegramFetcher
       });
       return jsonResponse({ accepted: true, handled: "batch_stop_requested" }, 202);

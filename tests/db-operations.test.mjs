@@ -3,7 +3,9 @@ import test from "node:test";
 
 import {
   addAgentMemory,
+  claimMergeIntentAttempt,
   claimPullRequestDecision,
+  claimTelegramNotification,
   completePullRequestDecision,
   deactivateInstallationRepositories,
   findIssueControl,
@@ -92,6 +94,7 @@ test("updates repository review and merge settings within a maintainer scope", a
     "merge",
     "strict",
     "Require regression tests",
+    null,
     1,
     987654
   ]);
@@ -486,6 +489,37 @@ test("lists maintainer memory in one tenant-scoped query", async () => {
   assert.deepEqual(await listMaintainerAgentMemory(database, 1, 100), memories);
   assert.deepEqual(database.statements[0].bindings, [1, 100]);
   assert.match(database.statements[0].sql, /WHERE maintainer_id = \?/);
+});
+
+test("only one concurrent CI webhook can claim a merge attempt", async () => {
+  const database = createDatabase({ runResults: [result({ changes: 1 }), result({ changes: 0 })] });
+
+  const first = await claimMergeIntentAttempt(database, 11, "2026-08-26T11:00:00.000Z");
+  const second = await claimMergeIntentAttempt(database, 11, "2026-08-26T11:00:00.000Z");
+
+  assert.equal(first, true);
+  // The losing writer sees a changed updated_at and must not attempt the merge too.
+  assert.equal(second, false);
+  assert.match(database.statements[0].sql, /state = 'pending'/);
+  assert.match(database.statements[0].sql, /updated_at = \?/);
+  assert.match(database.statements[0].sql, /attempts = attempts \+ 1/);
+});
+
+test("suppresses an identical repeat notification but allows a changed one", async () => {
+  const database = createDatabase({
+    // A successful claim also prunes old rows, which consumes a run result.
+    runResults: [result({ changes: 1 }), result({ changes: 1 }), result({ changes: 0 })]
+  });
+
+  const firstSend = await claimTelegramNotification(database, 7, 19, 73, "missing_linked_issue", "aaaa1111");
+  const duplicate = await claimTelegramNotification(database, 7, 19, 73, "missing_linked_issue", "aaaa1111");
+
+  assert.equal(firstSend, true);
+  assert.equal(duplicate, false);
+  const insert = database.statements[0];
+  assert.match(insert.sql, /INSERT INTO telegram_notifications/);
+  assert.match(insert.sql, /fingerprint <> excluded\.fingerprint/);
+  assert.deepEqual(insert.bindings.slice(0, 5), [7, 19, 73, "missing_linked_issue", "aaaa1111"]);
 });
 
 function createDatabase({ firstResults = [], runResults = [], allResults = [] } = {}) {
