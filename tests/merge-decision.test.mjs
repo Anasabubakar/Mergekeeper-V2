@@ -241,6 +241,61 @@ test("sends the digest, merges, and posts point eligibility for the recorded ass
   assert.deepEqual(database.statements[4].bindings, ["merged", 7, 19, 777888]);
 });
 
+test("automatically updates an out-of-date branch instead of waiting", async () => {
+  const database = createDatabase([result({ changes: 1 })]);
+  const requests = [];
+
+  const outcome = await evaluateMergeDecision({
+    database,
+    maintainerId: 7,
+    repository,
+    pullRequest,
+    deliveryId: "delivery-behind",
+    installationToken: "ghs_example-token",
+    telegramUserId: 812345678,
+    telegramToken: "1234567890:telegram-test-token",
+    githubFetcher: async (input, init) => {
+      const request = new Request(input, init);
+      requests.push(request);
+      if (request.url.includes("/check-runs")) {
+        return Response.json({
+          total_count: 1,
+          check_runs: [{ status: "completed", conclusion: "success" }]
+        });
+      }
+      if (request.url.includes("/status?")) {
+        return Response.json({ state: "pending", total_count: 0, statuses: [] });
+      }
+      if (request.url.endsWith("/pulls/73")) {
+        return Response.json({
+          state: "open",
+          draft: false,
+          head: { sha: "abc123" },
+          mergeable: true,
+          mergeable_state: "behind"
+        });
+      }
+      if (request.url.endsWith("/pulls/73/update-branch")) {
+        return Response.json({ message: "Updating pull request branch.", url: "https://example" });
+      }
+      if (request.url.includes("/issues/73/comments?per_page=100")) return Response.json([]);
+      if (request.url.endsWith("/issues/73/comments")) {
+        return Response.json({ id: 993, html_url: "https://github.com/example-org/example-repo/pull/73#issuecomment-993" });
+      }
+      throw new Error("Unexpected GitHub request: " + request.url);
+    }
+  });
+
+  assert.equal(outcome, "branch_updating");
+  assert.equal(requests.some((request) => request.url.endsWith("/reviews")), false);
+  assert.equal(requests.some((request) => request.url.endsWith("/merge")), false);
+  const updateRequest = requests.find((request) => request.url.endsWith("/update-branch"));
+  assert.equal(updateRequest.method, "PUT");
+  assert.deepEqual(await updateRequest.json(), { expected_head_sha: "abc123" });
+  const commentRequest = requests.find((request) => request.url.endsWith("/issues/73/comments"));
+  assert.match((await commentRequest.json()).body, /out-of-date with the base branch/);
+});
+
 test("does not claim a merge when the reviewed head changed", async () => {
   const database = createDatabase([result({ changes: 1 })]);
 

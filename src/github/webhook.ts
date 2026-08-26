@@ -1207,6 +1207,7 @@ function formatReviewDecisionAction(decision: MergeDecisionOutcome): string {
     case "held": return "Held by maintainer; no merge action was taken.";
     case "head_changed": return "The PR changed during review; it needs another review.";
     case "merge_conflict": return "Merge conflict detected; update from `main`, resolve the conflicts, and push the fix.";
+    case "branch_updating": return "Branch is out-of-date with base; MergeKeeper requested an automatic update and will resume once CI passes on the new commit.";
     case "draft": return "Draft PR; no merge action was taken.";
     case "not_open": return "The PR is no longer open.";
     case "decision_already_claimed": return "Another decision is already processing this PR.";

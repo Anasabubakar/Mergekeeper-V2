@@ -13,6 +13,7 @@ export interface GitHubPullRequestState {
   headSha: string;
   mergeable: boolean | null;
   baseRef?: string;
+  mergeableState?: string;
 }
 
 export interface GitHubMergeResult {
@@ -78,7 +79,56 @@ export async function getGitHubPullRequestState({
     draft: payload.draft,
     headSha: head.sha,
     mergeable: payload.mergeable,
-    ...(typeof base?.ref === "string" && base.ref.length > 0 ? { baseRef: base.ref } : {})
+    ...(typeof base?.ref === "string" && base.ref.length > 0 ? { baseRef: base.ref } : {}),
+    ...(typeof payload.mergeable_state === "string" && payload.mergeable_state.length > 0
+      ? { mergeableState: payload.mergeable_state }
+      : {})
+  };
+}
+
+export async function updateGitHubPullRequestBranch({
+  owner,
+  repository,
+  pullRequestNumber,
+  token,
+  expectedHeadSha,
+  fetcher = fetch
+}: {
+  owner: string;
+  repository: string;
+  pullRequestNumber: number;
+  token: string;
+  expectedHeadSha: string;
+  fetcher?: typeof fetch;
+}): Promise<{ message: string }> {
+  assertCommonInput(owner, repository, pullRequestNumber, token);
+
+  if (expectedHeadSha.length === 0 || /\s/.test(expectedHeadSha)) {
+    throw new TypeError("GitHub expected head SHA must be a non-empty token");
+  }
+
+  const response = await fetcher(
+    GITHUB_API_URL +
+      "/repos/" +
+      encodeURIComponent(owner) +
+      "/" +
+      encodeURIComponent(repository) +
+      "/pulls/" +
+      pullRequestNumber +
+      "/update-branch",
+    {
+      method: "PUT",
+      headers: {
+        ...githubHeaders(token),
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({ expected_head_sha: expectedHeadSha })
+    }
+  );
+  const payload = await readGitHubJson(response, "pull request branch update");
+
+  return {
+    message: typeof payload.message === "string" ? payload.message : "Branch update was requested."
   };
 }
 

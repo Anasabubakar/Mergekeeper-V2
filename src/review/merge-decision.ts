@@ -9,7 +9,8 @@ import {
 import { getGitHubCiStatus, type GitHubCiState } from "../github/ci-client.ts";
 import {
   getGitHubPullRequestState,
-  mergeGitHubPullRequest
+  mergeGitHubPullRequest,
+  updateGitHubPullRequestBranch
 } from "../github/merge-client.ts";
 import { postPullRequestBlockComment } from "../github/merge-feedback.ts";
 import {
@@ -24,6 +25,7 @@ import {
 
 export type MergeDecisionOutcome =
   | "approved"
+  | "branch_updating"
   | "ci_failing"
   | "ci_missing"
   | "ci_pending"
@@ -161,6 +163,16 @@ export async function evaluateMergeDecision({
       githubFetcher
     });
     return "merge_conflict";
+  }
+
+  if (current.mergeableState === "behind") {
+    return await updateBehindBranch({
+      repository,
+      pullRequest,
+      headSha,
+      installationToken,
+      githubFetcher
+    });
   }
 
   const claimed = await claimPullRequestDecision(
@@ -462,6 +474,73 @@ async function readPullRequestStateOrFallback({
     return await readPullRequestState({ repository, pullRequestNumber, installationToken, githubFetcher });
   } catch {
     return { state: "open", draft: false, headSha, mergeable: null };
+  }
+}
+
+async function updateBehindBranch({
+  repository,
+  pullRequest,
+  headSha,
+  installationToken,
+  githubFetcher
+}: {
+  repository: RepositoryRow;
+  pullRequest: PullRequestEventRow;
+  headSha: string;
+  installationToken: string;
+  githubFetcher?: typeof fetch;
+}): Promise<MergeDecisionOutcome> {
+  try {
+    await updateGitHubPullRequestBranch({
+      owner: repository.owner,
+      repository: repository.name,
+      pullRequestNumber: pullRequest.pr_number,
+      token: installationToken,
+      expectedHeadSha: headSha,
+      fetcher: githubFetcher
+    });
+
+    await upsertGitHubIssueComment({
+      owner: repository.owner,
+      repository: repository.name,
+      issueNumber: pullRequest.pr_number,
+      token: installationToken,
+      marker: "<!-- mergekeeper:branch-update -->",
+      body:
+        "<!-- mergekeeper:branch-update -->\n" +
+        "**MergeKeeper merge status**\n\n" +
+        "Status: **updating branch**\n\n" +
+        "This branch is out-of-date with the base branch. MergeKeeper requested an automatic update from `" +
+        (repository.owner + "/" + repository.name) +
+        "`'s base branch. CI will run on the new commit and MergeKeeper will resume the merge decision automatically once it reports.",
+      fetcher: githubFetcher
+    });
+
+    return "branch_updating";
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        log: "github_branch_update_failed",
+        repository: repository.full_name,
+        pullRequestNumber: pullRequest.pr_number,
+        message: error instanceof Error ? error.message : "unknown_error"
+      })
+    );
+
+    const failureReason =
+      error instanceof Error
+        ? error.message
+        : "Automatically updating the branch failed without a detailed reason.";
+    await tryPostPullRequestBlockComment({
+      repository,
+      pullRequestNumber: pullRequest.pr_number,
+      installationToken,
+      state: { state: "open", draft: false, headSha, mergeable: true, mergeableState: "behind" },
+      blocker: { kind: "merge_failed", reason: failureReason },
+      githubFetcher
+    });
+
+    return "merge_failed";
   }
 }
 
