@@ -3,7 +3,8 @@ import { getGitHubCiStatus } from "../github/ci-client.ts";
 import {
   closeGitHubPullRequest,
   getGitHubPullRequestState,
-  mergeGitHubPullRequest
+  mergeGitHubPullRequest,
+  updateGitHubPullRequestBranch
 } from "../github/merge-client.ts";
 import { describeUnbypassableMergeFailure, postPullRequestBlockComment } from "../github/merge-feedback.ts";
 import {
@@ -163,7 +164,11 @@ export async function executePullRequestAction({
       fetcher,
       telegramFetcher
     });
-    if (command.kind === "merge" && mergeResult.outcome === "pull_request_action_blocked") {
+    if (
+      command.kind === "merge" &&
+      mergeResult.outcome === "pull_request_action_blocked" &&
+      !mergeResult.message.startsWith("Merge deferred")
+    ) {
       await postBlockCommentBestEffort({
         owner: repository.owner,
         repository: repository.name,
@@ -270,6 +275,38 @@ async function handleMerge({
   }
   if (state.mergeable === false) {
     return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} is not mergeable.`);
+  }
+  if (state.mergeableState === "behind") {
+    try {
+      await updateGitHubPullRequestBranch({
+        owner: repository.owner,
+        repository: repository.name,
+        pullRequestNumber,
+        token: installationToken,
+        expectedHeadSha: state.headSha,
+        fetcher
+      });
+      try {
+        await upsertGitHubIssueComment({
+          owner: repository.owner,
+          repository: repository.name,
+          issueNumber: pullRequestNumber,
+          token: installationToken,
+          marker: "<!-- mergekeeper:branch-update -->",
+          body:
+            "<!-- mergekeeper:branch-update -->\n" +
+            "**MergeKeeper merge status**\n\n" +
+            "Status: **updating branch**\n\n" +
+            "This branch is out-of-date with the base branch. MergeKeeper requested an automatic update per the maintainer's merge request. CI will run on the new commit and MergeKeeper will resume the merge decision automatically once it reports.",
+          fetcher
+        });
+      } catch (error) {
+        console.error(JSON.stringify({ log: "github_manual_branch_update_comment_failed", repository: repository.full_name, pullRequestNumber, message: error instanceof Error ? error.message : "unknown_error" }));
+      }
+      return blocked(`Merge deferred - ${repository.full_name} PR #${pullRequestNumber} was out-of-date with its base branch. MergeKeeper requested an automatic update; it will re-review the new commit and resume the merge once CI passes.`);
+    } catch (error) {
+      return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} is out-of-date with its base branch, and the automatic update failed: ${error instanceof Error ? error.message : "unknown error"}`);
+    }
   }
   if (!reviewOverride && (event === null || event.linked_issue_number === null)) {
     return blocked(`Merge blocked - ${repository.full_name} PR #${pullRequestNumber} has no linked issue.`);
