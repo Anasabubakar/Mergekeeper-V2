@@ -5,7 +5,7 @@ import {
   getGitHubPullRequestState,
   mergeGitHubPullRequest
 } from "../github/merge-client.ts";
-import { postPullRequestBlockComment } from "../github/merge-feedback.ts";
+import { describeUnbypassableMergeFailure, postPullRequestBlockComment } from "../github/merge-feedback.ts";
 import {
   createGitHubIssueComment,
   upsertGitHubIssueComment,
@@ -195,9 +195,10 @@ export async function executePullRequestAction({
         fetcher
       });
     }
+    const unbypassableNote = describeUnbypassableMergeFailure(detail);
     return {
       outcome: "pull_request_action_failed",
-      message: `Action failed - ${repository.full_name} PR #${command.pullRequestNumber}.${detail} No further action was taken.`
+      message: `Action failed - ${repository.full_name} PR #${command.pullRequestNumber}.${detail} No further action was taken.${unbypassableNote === null ? "" : `\n${unbypassableNote}`}`
     };
   }
 }

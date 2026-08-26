@@ -12,7 +12,7 @@ import {
   mergeGitHubPullRequest,
   updateGitHubPullRequestBranch
 } from "../github/merge-client.ts";
-import { postPullRequestBlockComment } from "../github/merge-feedback.ts";
+import { describeUnbypassableMergeFailure, postPullRequestBlockComment } from "../github/merge-feedback.ts";
 import {
   createGitHubPullRequestReview,
   upsertGitHubIssueComment
@@ -275,6 +275,7 @@ export async function evaluateMergeDecision({
       });
 
       try {
+        const unbypassableNote = describeUnbypassableMergeFailure(merge.message);
         await sendTelegramMessage({
           token: telegramToken,
           chatId: telegramUserId,
@@ -284,7 +285,8 @@ export async function evaluateMergeDecision({
             " #" +
             pullRequest.pr_number +
             "\n" +
-            merge.message,
+            merge.message +
+            (unbypassableNote === null ? "" : "\n" + unbypassableNote),
           fetcher: telegramFetcher
         });
       } catch (error) {
@@ -355,6 +357,7 @@ export async function evaluateMergeDecision({
     );
 
     const failureReason = error instanceof Error ? error.message : "The merge decision failed without a detailed reason.";
+    const unbypassableNote = describeUnbypassableMergeFailure(failureReason);
     await tryPostPullRequestBlockComment({
       repository,
       pullRequestNumber: pullRequest.pr_number,
@@ -373,7 +376,9 @@ export async function evaluateMergeDecision({
           repository.full_name +
           " #" +
           pullRequest.pr_number +
-          "\n" + failureReason + "\nActionable details were posted on the PR.",
+          "\n" + failureReason +
+          (unbypassableNote === null ? "" : "\n" + unbypassableNote) +
+          "\nActionable details were posted on the PR.",
         fetcher: telegramFetcher
       });
     } catch (notificationError) {
