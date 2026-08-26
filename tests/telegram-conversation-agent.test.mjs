@@ -623,6 +623,76 @@ test("parses a merge-override PR range as a batch instead of only its first numb
   assert.equal(singlePrAction?.actions[0].pullRequestNumber, 664);
 });
 
+test("a dependabot-scoped request does not widen to every open PR", () => {
+  // This exact phrasing once approved four unrelated contributor PRs, because the
+  // "dependabot" qualifier was dropped and it became "merge ALL open PRs".
+  const repositories = [{
+    owner: "TrusTrove",
+    name: "TrusTrove-contract",
+    full_name: "TrusTrove/TrusTrove-contract"
+  }];
+
+  const scoped = parseDeterministicAllOpenCommand(
+    "merge override all dependabot PRs in trustrove contract",
+    null,
+    repositories,
+    true
+  );
+  assert.deepEqual(scoped?.actions, [{
+    kind: "merge_all_open",
+    repository: "TrusTrove/TrusTrove-contract",
+    openerFilter: "dependency_bot",
+    reviewOverride: true
+  }]);
+  assert.match(scoped.reply, /dependency-bot/);
+
+  // A genuinely unscoped request must still cover everything.
+  const unscoped = parseDeterministicAllOpenCommand(
+    "merge all the open PRs in trustrove contract",
+    null,
+    repositories,
+    false
+  );
+  assert.equal(unscoped?.actions[0].openerFilter, undefined);
+});
+
+test("asks which repository instead of going silent when none is named", () => {
+  // "merge override all dependabot PRs" with no repository used to return null and fall
+  // through to the model, which left the maintainer watching "typing…" with no answer.
+  const repositories = [
+    { owner: "TrusTrove", name: "TrusTrove-contract", full_name: "TrusTrove/TrusTrove-contract" },
+    { owner: "TrusTrove", name: "TrusTrove-app", full_name: "TrusTrove/TrusTrove-app" }
+  ];
+
+  const action = parseDeterministicAllOpenCommand(
+    "merge override all dependabot PRs",
+    null,
+    repositories,
+    true
+  );
+
+  assert.deepEqual(action?.actions, []);
+  assert.match(action.reply, /Which repository\?/);
+  assert.match(action.reply, /TrusTrove\/TrusTrove-contract/);
+});
+
+test("recognizes misspelled dependency-bot qualifiers as scoping", () => {
+  const repositories = [{
+    owner: "TrusTrove",
+    name: "TrusTrove-contract",
+    full_name: "TrusTrove/TrusTrove-contract"
+  }];
+
+  for (const text of [
+    "merge all depandand bot pr in trustrove contract",
+    "merge override all dependency PRs in trustrove contract",
+    "merge all renovate prs in trustrove contract"
+  ]) {
+    const action = parseDeterministicAllOpenCommand(text, null, repositories, true);
+    assert.equal(action?.actions[0].openerFilter, "dependency_bot", text);
+  }
+});
+
 test("an explicit squash overrides only missing-issue dependency-bot PRs", () => {
   assert.equal(shouldOverrideDependencyBotMissingIssue({ opener_handle: "dependabot[bot]", status: "missing_linked_issue" }, "squash"), true);
   assert.equal(shouldOverrideDependencyBotMissingIssue({ opener_handle: "renovate[bot]", status: "missing_linked_issue" }, "squash"), true);

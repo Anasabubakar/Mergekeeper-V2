@@ -92,9 +92,9 @@ test("lists open pull requests with current head and mergeability", async () => 
     token,
     fetcher: async (input, init) => {
       capturedRequest = new Request(input, init);
-      return Response.json([{ number: 73, title: "Review state", state: "open", draft: false, head: { sha: "abc123" }, mergeable: true }]);
+      return Response.json([{ number: 73, title: "Review state", state: "open", draft: false, head: { sha: "abc123" }, mergeable: true, user: { login: "dependabot[bot]" } }]);
     }
   });
-  assert.deepEqual(result, [{ number: 73, title: "Review state", state: "open", draft: false, headSha: "abc123", mergeable: true }]);
+  assert.deepEqual(result, [{ number: 73, title: "Review state", state: "open", draft: false, headSha: "abc123", mergeable: true, openerHandle: "dependabot[bot]" }]);
   assert.equal(capturedRequest.url, "https://api.github.com/repos/example-org/example-repo/pulls?state=open&per_page=100");
 });

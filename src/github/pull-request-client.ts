@@ -29,6 +29,8 @@ export interface GitHubOpenPullRequest {
   draft: boolean;
   headSha: string;
   mergeable: boolean | null;
+  /** Needed so a request scoped to one author cannot silently widen to every open PR. */
+  openerHandle: string | null;
 }
 
 export async function listGitHubOpenPullRequests({
@@ -67,7 +69,8 @@ export async function listGitHubOpenPullRequests({
   return payload.flatMap((item) => {
     const head = isRecord(item) && isRecord(item.head) ? item.head : null;
     if (!isRecord(item) || !isPositiveSafeInteger(item.number) || typeof item.title !== "string" || typeof item.state !== "string" || typeof item.draft !== "boolean" || typeof head?.sha !== "string" || head.sha.length === 0 || (item.mergeable !== undefined && item.mergeable !== null && typeof item.mergeable !== "boolean")) return [];
-    return [{ number: item.number, title: item.title, state: item.state, draft: item.draft, headSha: head.sha, mergeable: typeof item.mergeable === "boolean" ? item.mergeable : null }];
+    const user = isRecord(item.user) ? item.user : null;
+    return [{ number: item.number, title: item.title, state: item.state, draft: item.draft, headSha: head.sha, mergeable: typeof item.mergeable === "boolean" ? item.mergeable : null, openerHandle: typeof user?.login === "string" ? user.login : null }];
   });
 }
 

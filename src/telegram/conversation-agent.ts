@@ -56,7 +56,7 @@ type ConversationAction =
   | { kind: "status"; repository: string; pullRequestNumber: number }
   | { kind: "review"; repository: string; pullRequestNumber: number; mergeAfter?: boolean; reviewOverride?: boolean; mergeMethod?: "squash" | "merge" }
   | { kind: "merge_batch"; repository: string; pullRequestNumbers: number[]; reviewOverride?: boolean; mergeMethod?: "squash" | "merge" }
-  | { kind: "merge_all_open"; repository: string; reviewOverride?: boolean; mergeMethod?: "squash" | "merge" }
+  | { kind: "merge_all_open"; repository: string; reviewOverride?: boolean; mergeMethod?: "squash" | "merge"; openerFilter?: "dependency_bot" }
   | { kind: "assign"; repository: string; issueNumber: number; assigneeHandle: string }
   | {
       kind: "configure_repository";
@@ -446,12 +446,23 @@ async function applyActions({
           token: installationToken.token,
           fetcher: githubFetcher
         });
-        pullRequestNumbers = openPullRequests
+        // An author qualifier must narrow the batch. Widening "all dependabot PRs" to
+        // every open PR once made MergeKeeper approve four unrelated contributor PRs.
+        const eligible = action.openerFilter === "dependency_bot"
+          ? openPullRequests.filter((pullRequest) => isDependencyBotHandle(pullRequest.openerHandle))
+          : openPullRequests;
+
+        pullRequestNumbers = eligible
           .map((pullRequest) => pullRequest.number)
           .sort((left, right) => left - right)
           .slice(0, 20);
-        if (openPullRequests.length > pullRequestNumbers.length) {
-          openPullRequestLimitNote = `Only the first ${pullRequestNumbers.length} of ${openPullRequests.length} open PRs were processed in this run. Send the command again for the remainder.`;
+
+        if (action.openerFilter === "dependency_bot" && eligible.length === 0) {
+          summaries.push(`No open dependency-bot pull requests were found in ${repository.full_name}. Nothing was approved or merged.`);
+          continue;
+        }
+        if (eligible.length > pullRequestNumbers.length) {
+          openPullRequestLimitNote = `Only the first ${pullRequestNumbers.length} of ${eligible.length} matching PRs were processed in this run. Send the command again for the remainder.`;
         }
       }
       for (const pullRequestNumber of pullRequestNumbers) {
@@ -775,14 +786,34 @@ export function parseDeterministicAllOpenCommand(text: string, contextText?: str
   if (!directRequest && !confirmedRequest) return null;
 
   const repository = resolveDeterministicRepository(combined, repositories);
-  if (repository === undefined) return null;
+  if (repository === undefined) {
+    // The intent is unambiguous, only the target is missing. Falling through to the model
+    // here is what made a clear batch request sit on "typing…" and never answer.
+    if (repositories.length > 0) {
+      return {
+        reply: `Which repository? I can merge the open pull requests in: ${repositories
+          .slice(0, 10)
+          .map((entry) => entry.full_name)
+          .join(", ")}. Send the command again naming one.`,
+        actions: []
+      };
+    }
+    return null;
+  }
 
+  // "all dependabot PRs" is NOT "all PRs": dropping the qualifier here once made
+  // MergeKeeper approve four unrelated contributor PRs. An author qualifier must narrow
+  // the batch, never be discarded.
+  // Deliberately loose about spelling: mis-scoping narrow only merges fewer PRs, while
+  // mis-scoping wide approves other people's work. Err toward the narrower reading.
+  const dependencyBotOnly = /\b(?:renovate|dep[ae]nd\w*)\b/i.test(text);
   const squash = /\bsquash\b/i.test(combined);
   return {
-    reply: `I’ll review and merge the open pull requests in ${repository} sequentially${reviewOverride ? " with the confirmed review override" : ""}.`,
+    reply: `I’ll review and merge the open ${dependencyBotOnly ? "dependency-bot " : ""}pull requests in ${repository} sequentially${reviewOverride ? " with the confirmed review override" : ""}.`,
     actions: [{
       kind: "merge_all_open",
       repository,
+      ...(dependencyBotOnly ? { openerFilter: "dependency_bot" as const } : {}),
       ...(reviewOverride ? { reviewOverride: true } : {}),
       ...(squash ? { mergeMethod: "squash" as const } : {})
     }]

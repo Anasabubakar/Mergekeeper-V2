@@ -353,7 +353,9 @@ async function handleMerge({
       pullRequestNumber,
       token: installationToken,
       event: "APPROVE",
-      body: "**Approved**\n\nMaintainer-authorized dependency-bot merge.",
+      // Must not assert why the maintainer overrode; this used to claim every override
+      // was a "dependency-bot merge", which was simply false on contributor PRs.
+      body: "**Approved**\n\nMerged on the maintainer's explicit instruction, without an automated MergeKeeper review.",
       commitId: state.headSha,
       fetcher
     });
