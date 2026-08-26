@@ -144,9 +144,12 @@ export async function handleConversationalTelegramMessage({
     const commandRepositories = affirmativeReply
       ? await listActiveRepositories(database, maintainerId)
       : deterministicRepositories;
+    // Batch (range) must be tried before the single-PR review/merge parser -
+    // "pr 664-666" otherwise matches the single-PR parser's PR-number regex
+    // on just the first number and silently drops the rest of the range.
     const deterministicAction = parseDeterministicAllOpenCommand(text, commandContext, commandRepositories, reviewOverrideConfirmed)
-      ?? parseDeterministicReviewMergeCommand(text, commandContext, commandRepositories, reviewOverrideConfirmed)
-      ?? parseDeterministicBatchCommand(text, commandContext, commandRepositories, reviewOverrideConfirmed);
+      ?? parseDeterministicBatchCommand(text, commandContext, commandRepositories, reviewOverrideConfirmed)
+      ?? parseDeterministicReviewMergeCommand(text, commandContext, commandRepositories, reviewOverrideConfirmed);
     const result = deterministicAction ?? await runConversationAgent(database, maintainerId, provider, aiFetcher ?? fetcher, reviewOverrideConfirmed, contextText);
     const actionSummary = await applyActions({
       database,

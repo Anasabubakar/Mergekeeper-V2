@@ -590,6 +590,39 @@ test("parses a direct review-and-merge-all request without calling the model", (
   }]);
 });
 
+test("parses a merge-override PR range as a batch instead of only its first number", () => {
+  const repositories = [{
+    owner: "TrusTrove",
+    name: "TrusTrove-contract",
+    full_name: "TrusTrove/TrusTrove-contract"
+  }];
+  const reviewOverride = hasExplicitReviewOverride("merge override pr 664-666 in trustrove contract", null);
+  assert.equal(reviewOverride, true);
+
+  const batchAction = parseDeterministicBatchCommand(
+    "merge override pr 664-666 in trustrove contract",
+    null,
+    repositories,
+    reviewOverride
+  );
+  assert.deepEqual(batchAction?.actions, [{
+    kind: "merge_batch",
+    repository: "TrusTrove/TrusTrove-contract",
+    pullRequestNumbers: [664, 665, 666],
+    reviewOverride: true
+  }]);
+
+  // The single-PR parser must not run first - it would otherwise match on
+  // just the "664" in "pr 664-666" and silently drop 665 and 666.
+  const singlePrAction = parseDeterministicReviewMergeCommand(
+    "merge override pr 664-666 in trustrove contract",
+    null,
+    repositories,
+    reviewOverride
+  );
+  assert.equal(singlePrAction?.actions[0].pullRequestNumber, 664);
+});
+
 test("an explicit squash overrides only missing-issue dependency-bot PRs", () => {
   assert.equal(shouldOverrideDependencyBotMissingIssue({ opener_handle: "dependabot[bot]", status: "missing_linked_issue" }, "squash"), true);
   assert.equal(shouldOverrideDependencyBotMissingIssue({ opener_handle: "renovate[bot]", status: "missing_linked_issue" }, "squash"), true);
