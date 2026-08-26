@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import test from "node:test";
 
-import { handleConversationalTelegramMessage, hasExplicitReviewOverride, parseDeterministicAllOpenCommand, parseDeterministicBatchCommand, parseDeterministicReviewMergeCommand, shouldOverrideDependencyBotMissingIssue } from "../src/telegram/conversation-agent.ts";
+import { handleConversationalTelegramMessage, hasExplicitReviewOverride, parseDeterministicAllOpenCommand, parseDeterministicBatchCommand, parseDeterministicReviewMergeCommand, parseDeterministicReviewRangeCommand, shouldOverrideDependencyBotMissingIssue } from "../src/telegram/conversation-agent.ts";
 import { encryptProviderApiKey } from "../src/ai/provider-credentials.ts";
 
 const provider = {
@@ -654,6 +654,81 @@ test("a dependabot-scoped request does not widen to every open PR", () => {
     false
   );
   assert.equal(unscoped?.actions[0].openerFilter, undefined);
+});
+
+test("handles a review-only PR range without going through the model", () => {
+  // "review pr 578-589 in trustrove-app" had no deterministic path, fell through to the
+  // model, and came back as "the AI provider returned an unsupported response".
+  const repositories = [
+    { owner: "TrusTrove", name: "TrusTrove-app", full_name: "TrusTrove/TrusTrove-app" }
+  ];
+
+  for (const text of [
+    "review pr 578-582 in trustrove-app",
+    "review pr 578 - 582 in trustrove app",
+    "reveiw prs 578 to 582 in trustrove-app"
+  ]) {
+    const action = parseDeterministicReviewRangeCommand(text, null, repositories);
+    assert.deepEqual(action?.actions, [{
+      kind: "review_batch",
+      repository: "TrusTrove/TrusTrove-app",
+      pullRequestNumbers: [578, 579, 580, 581, 582]
+    }], text);
+  }
+
+  // A range that also says "merge" belongs to the merge parser, not this one.
+  assert.equal(
+    parseDeterministicReviewRangeCommand("review and merge pr 578-582 in trustrove-app", null, repositories),
+    null
+  );
+});
+
+test("keeps a usable answer when the model emits one unsupported action", async () => {
+  // Previously a single bad action threw away the model's whole response, including its
+  // reply, and surfaced only "unsupported response".
+  const messages = [];
+  const database = createDatabase({
+    firstResults: [providerRow(), null],
+    allResults: [
+      result({ results: [repositoryRow()] }),
+      result({ results: [] }),
+      result({ results: [] }),
+      result({ results: [] }),
+      result({ results: [repositoryRow()] })
+    ]
+  });
+
+  const handled = await handleConversationalTelegramMessage({
+    database,
+    maintainerId: 1,
+    encryptionKey,
+    text: "Hold example-org/example-repo PR 73 please.",
+    chatId: 6276900263,
+    token: "123:test",
+    fetcher: async (input, init) => {
+      const request = new Request(input, init);
+      if (request.url.includes("api.telegram.org")) {
+        messages.push(await request.json());
+        return telegramResponse(request);
+      }
+      return Response.json({
+        choices: [{ message: { content: JSON.stringify({
+          reply: "Holding #73 now.",
+          actions: [
+            { kind: "hold", repository: "example-org/example-repo", pullRequestNumber: 73 },
+            { kind: "teleport", repository: "example-org/example-repo" }
+          ]
+        }) } }]
+      });
+    }
+  });
+
+  assert.equal(handled, "conversation_replied");
+  const reply = messages.at(-1).text;
+  assert.match(reply, /Holding #73 now\./);
+  assert.match(reply, /skipped 1 step/);
+  // The valid action still ran rather than being discarded with the invalid one.
+  assert.equal(database.statements.some((statement) => statement.sql.includes("INSERT INTO pull_request_controls")), true);
 });
 
 test("asks which repository instead of going silent when none is named", () => {
