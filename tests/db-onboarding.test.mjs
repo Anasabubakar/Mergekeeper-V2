@@ -9,7 +9,8 @@ import {
   findActiveInstallationOwner,
   findActiveGitHubConnectionState,
   findInstallationByGitHubId,
-  findMaintainerByTelegramUserId
+  findMaintainerByTelegramUserId,
+  setMaintainerAgentEnabled
 } from "../src/db/onboarding.ts";
 
 const now = new Date("2026-08-16T12:00:00.000Z");
@@ -43,6 +44,7 @@ test("claims an invite and returns the tenant maintainer", async () => {
               ai_api_key_ciphertext: null,
               ai_api_key_nonce: null,
               ai_api_key_version: null,
+              agent_enabled: 1,
               maintainer_created_at: "2026-08-16 12:00:00",
               maintainer_updated_at: "2026-08-16 12:00:00",
               token_hash: "a".repeat(64),
@@ -192,6 +194,7 @@ test("scopes maintainer and installation lookups", async () => {
     ai_api_key_ciphertext: null,
     ai_api_key_nonce: null,
     ai_api_key_version: null,
+    agent_enabled: 1,
     created_at: "2026-08-16 12:00:00",
     updated_at: "2026-08-16 12:00:00"
   };
@@ -232,6 +235,17 @@ test("finds the active maintainer and Telegram owner for a GitHub installation",
   });
   assert.deepEqual(database.statements[0].bindings, [222333444]);
   assert.match(database.statements[0].sql, /gi\.active = 1/);
+  assert.match(database.statements[0].sql, /m\.agent_enabled = 1/);
+});
+
+test("toggles the maintainer agent_enabled flag", async () => {
+  const database = createDatabase({});
+
+  await setMaintainerAgentEnabled(database, 7, false);
+
+  assert.match(database.statements[0].sql, /UPDATE maintainers/);
+  assert.match(database.statements[0].sql, /SET agent_enabled = \?/);
+  assert.deepEqual(database.statements[0].bindings, [0, 7]);
 });
 
 function createDatabase({ firstResults = [], batchResults = [] } = {}) {

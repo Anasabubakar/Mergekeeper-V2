@@ -28,6 +28,53 @@ test("accepts a signed D1-authorized maintainer update", async () => {
   assert.deepEqual(await response.json(), { accepted: true, handled: "status" });
 });
 
+test("pauses automatic processing with /off", async () => {
+  const messages = [];
+  const database = createDatabase({ firstResults: [rootMaintainer] });
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "/off")),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { accepted: true, handled: "agent_off" });
+  assert.match(messages[0].text, /MergeKeeper is off/);
+  const update = database.statements.find((statement) => /UPDATE maintainers/.test(statement.sql));
+  assert.deepEqual(update.bindings, [0, rootMaintainer.id]);
+});
+
+test("resumes automatic processing with /on", async () => {
+  const messages = [];
+  const pausedMaintainer = maintainer(1, 6276900263, 0);
+  const database = createDatabase({ firstResults: [pausedMaintainer] });
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "/on")),
+    { ...env, DB: database },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { accepted: true, handled: "agent_on" });
+  assert.match(messages[0].text, /MergeKeeper is on/);
+  const update = database.statements.find((statement) => /UPDATE maintainers/.test(statement.sql));
+  assert.deepEqual(update.bindings, [1, pausedMaintainer.id]);
+});
+
+test("reports no change when /off is repeated while already off", async () => {
+  const messages = [];
+  const pausedMaintainer = maintainer(1, 6276900263, 0);
+  const response = await handleTelegramWebhook(
+    createRequest(createUpdate(6276900263, "/off")),
+    { ...env, DB: createDatabase({ firstResults: [pausedMaintainer] }) },
+    { telegramFetcher: createTelegramFetcher(messages) }
+  );
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { accepted: true, handled: "already_off" });
+  assert.match(messages[0].text, /already off/);
+});
+
 test("shows the repository guide when /repo is incomplete", async () => {
   const messages = [];
   const response = await handleTelegramWebhook(
@@ -322,6 +369,7 @@ test("claims a valid invite and authorizes the Telegram user", async () => {
               ai_api_key_ciphertext: null,
               ai_api_key_nonce: null,
               ai_api_key_version: null,
+              agent_enabled: 1,
               maintainer_created_at: "2026-08-16 12:00:00",
               maintainer_updated_at: "2026-08-16 12:00:00",
               token_hash: "b".repeat(64),
@@ -1247,7 +1295,7 @@ function assignmentRow() {
   };
 }
 
-function maintainer(id, telegramUserId) {
+function maintainer(id, telegramUserId, agentEnabled = 1) {
   return {
     id,
     telegram_user_id: telegramUserId,
@@ -1257,6 +1305,7 @@ function maintainer(id, telegramUserId) {
     ai_api_key_ciphertext: null,
     ai_api_key_nonce: null,
     ai_api_key_version: null,
+    agent_enabled: agentEnabled,
     created_at: "2026-08-16 12:00:00",
     updated_at: "2026-08-16 12:00:00"
   };

@@ -13,6 +13,7 @@ export interface MaintainerRow {
   ai_api_key_ciphertext: string | null;
   ai_api_key_nonce: string | null;
   ai_api_key_version: number | null;
+  agent_enabled: number;
   created_at: string;
   updated_at: string;
 }
@@ -82,7 +83,7 @@ export async function findMaintainerByTelegramUserId(
     .prepare(
       `SELECT id, telegram_user_id, allowlisted_email, ai_base_url, ai_model,
               ai_api_key_ciphertext, ai_api_key_nonce, ai_api_key_version,
-              created_at, updated_at
+              agent_enabled, created_at, updated_at
        FROM maintainers
        WHERE telegram_user_id = ?`
     )
@@ -100,12 +101,29 @@ export async function findMaintainerById(
     .prepare(
       `SELECT id, telegram_user_id, allowlisted_email, ai_base_url, ai_model,
               ai_api_key_ciphertext, ai_api_key_nonce, ai_api_key_version,
-              created_at, updated_at
+              agent_enabled, created_at, updated_at
        FROM maintainers
        WHERE id = ?`
     )
     .bind(maintainerId)
     .first<MaintainerRow>();
+}
+
+export async function setMaintainerAgentEnabled(
+  database: D1Database,
+  maintainerId: number,
+  enabled: boolean
+): Promise<void> {
+  assertPositiveSafeInteger(maintainerId, "Maintainer ID");
+
+  await database
+    .prepare(
+      `UPDATE maintainers
+       SET agent_enabled = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`
+    )
+    .bind(enabled ? 1 : 0, maintainerId)
+    .run();
 }
 
 export async function createMaintainerInvite(
@@ -184,6 +202,7 @@ export async function claimMaintainerInvite(
            m.ai_api_key_ciphertext,
            m.ai_api_key_nonce,
            m.ai_api_key_version,
+           m.agent_enabled,
            m.created_at AS maintainer_created_at,
            m.updated_at AS maintainer_updated_at,
            i.token_hash,
@@ -217,6 +236,7 @@ export async function claimMaintainerInvite(
       ai_api_key_ciphertext: nullableStringColumn(row.ai_api_key_ciphertext),
       ai_api_key_nonce: nullableStringColumn(row.ai_api_key_nonce),
       ai_api_key_version: nullableIntegerColumn(row.ai_api_key_version),
+      agent_enabled: numberColumn(row.agent_enabled, "agent_enabled"),
       created_at: stringColumn(row.maintainer_created_at, "maintainer_created_at"),
       updated_at: stringColumn(row.maintainer_updated_at, "maintainer_updated_at")
     },
@@ -419,7 +439,8 @@ export async function findActiveInstallationOwner(
        FROM github_installations gi
        JOIN maintainers m ON m.id = gi.maintainer_id
        WHERE gi.github_installation_id = ?
-         AND gi.active = 1`
+         AND gi.active = 1
+         AND m.agent_enabled = 1`
     )
     .bind(githubInstallationId)
     .first<{

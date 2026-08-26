@@ -4,7 +4,8 @@ import {
   claimMaintainerInvite,
   createGitHubConnectionState,
   createMaintainerInvite,
-  findMaintainerByTelegramUserId
+  findMaintainerByTelegramUserId,
+  setMaintainerAgentEnabled
 } from "../db/onboarding.ts";
 import {
   findRepositoryByFullName,
@@ -325,6 +326,7 @@ export async function handleTelegramWebhook(
         database: env.DB,
         maintainerId: maintainer.id,
         aiConfigured,
+        agentEnabled: maintainer.agent_enabled === 1,
         chatId: metadata.chatId,
         token: env.TELEGRAM_BOT_TOKEN,
         fetcher: dependencies.telegramFetcher
@@ -347,11 +349,39 @@ export async function handleTelegramWebhook(
         database: env.DB,
         maintainerId: maintainer.id,
         aiConfigured: maintainer.ai_api_key_ciphertext !== null,
+        agentEnabled: maintainer.agent_enabled === 1,
         token: env.TELEGRAM_BOT_TOKEN,
         chatId: metadata.chatId,
         fetcher: dependencies.telegramFetcher
       });
       return jsonResponse({ accepted: true, handled: "status" }, 202);
+    }
+
+    if (command?.name === "on" || command?.name === "off") {
+      const enable = command.name === "on";
+
+      if (maintainer.agent_enabled === (enable ? 1 : 0)) {
+        await sendTelegramMessage({
+          token: env.TELEGRAM_BOT_TOKEN,
+          chatId: metadata.chatId,
+          text: enable
+            ? "MergeKeeper is already on."
+            : "MergeKeeper is already off.",
+          fetcher: dependencies.telegramFetcher
+        });
+        return jsonResponse({ accepted: true, handled: enable ? "already_on" : "already_off" }, 202);
+      }
+
+      await setMaintainerAgentEnabled(env.DB, maintainer.id, enable);
+      await sendTelegramMessage({
+        token: env.TELEGRAM_BOT_TOKEN,
+        chatId: metadata.chatId,
+        text: enable
+          ? "MergeKeeper is on. GitHub webhooks will be processed automatically again."
+          : "MergeKeeper is off. GitHub webhooks for your repositories will be ignored until /on — no reviews, comments, or merges will happen, and no KV/D1 usage will be spent on them.",
+        fetcher: dependencies.telegramFetcher
+      });
+      return jsonResponse({ accepted: true, handled: enable ? "agent_on" : "agent_off" }, 202);
     }
 
     if (command?.name === "check") {

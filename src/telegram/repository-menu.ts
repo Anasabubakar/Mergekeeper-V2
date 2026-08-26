@@ -39,6 +39,8 @@ export async function sendTelegramHelp({
       "MergeKeeper commands",
       "/repo - Repository settings",
       "/status - Connection status",
+      "/on - Resume automatic processing",
+      "/off - Pause automatic processing (saves KV/API usage)",
       "/check [owner/repo] - Check all open PR statuses",
       "/stop - Stop the active PR batch",
       "/groups - Telegram group review settings",
@@ -87,10 +89,11 @@ export async function sendMaintainerStatus({
   database,
   maintainerId,
   aiConfigured,
+  agentEnabled,
   token,
   chatId,
   fetcher
-}: RepositoryMenuContext & { aiConfigured: boolean }): Promise<void> {
+}: RepositoryMenuContext & { aiConfigured: boolean; agentEnabled: boolean }): Promise<void> {
   const repositories = await listActiveRepositories(database, maintainerId);
   const mergeEnabled = repositories.filter((repository) => repository.merge_permission === 1).length;
 
@@ -99,6 +102,7 @@ export async function sendMaintainerStatus({
     chatId,
     text: [
       "MergeKeeper status",
+      `Agent: ${agentEnabled ? "on — processing PRs automatically" : "off — paused, /on to resume"}`,
       `Repositories: ${repositories.length}`,
       `Auto-merge enabled: ${mergeEnabled}`,
       `AI provider: ${aiConfigured ? "configured" : "not configured"}`
@@ -119,6 +123,7 @@ export async function handleRepositoryMenuCallback({
   database,
   maintainerId,
   aiConfigured,
+  agentEnabled,
   token,
   chatId,
   fetcher
@@ -126,6 +131,7 @@ export async function handleRepositoryMenuCallback({
   data: string;
   messageId: number;
   aiConfigured: boolean;
+  agentEnabled: boolean;
 }): Promise<string> {
   const repositories = await listActiveRepositories(database, maintainerId);
 
@@ -142,6 +148,7 @@ export async function handleRepositoryMenuCallback({
       messageId,
       text: [
         "MergeKeeper status",
+        `Agent: ${agentEnabled ? "on — processing PRs automatically" : "off — paused, /on to resume"}`,
         `Repositories: ${repositories.length}`,
         `Auto-merge enabled: ${mergeEnabled}`,
         `AI provider: ${aiConfigured ? "configured" : "not configured"}`

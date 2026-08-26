@@ -42,6 +42,8 @@ export const MERGEKEEPER_BOT_COMMANDS: TelegramBotCommand[] = [
   { command: "start", description: "Open MergeKeeper" },
   { command: "help", description: "Show all commands" },
   { command: "status", description: "Show connection status" },
+  { command: "on", description: "Resume automatic processing" },
+  { command: "off", description: "Pause automatic processing" },
   { command: "check", description: "Check open PR status" },
   { command: "stop", description: "Stop the active PR batch" },
   { command: "groups", description: "Manage Telegram group reviews" },
