@@ -241,13 +241,13 @@ test("uses an explicitly configured Anthropic messages endpoint", async () => {
   });
   const database = createDatabase({
     firstResults: [{
-      ai_base_url: anthropicProvider.baseUrl,
-      ai_model: anthropicProvider.model,
-      ai_response_format: "anthropic_messages",
-      ai_provider_template: null,
-      ai_api_key_ciphertext: anthropicKey.ciphertext,
-      ai_api_key_nonce: anthropicKey.nonce,
-      ai_api_key_version: anthropicKey.version
+      base_url: anthropicProvider.baseUrl,
+      model: anthropicProvider.model,
+      response_format: "anthropic_messages",
+      provider_template: null,
+      api_key_ciphertext: anthropicKey.ciphertext,
+      api_key_nonce: anthropicKey.nonce,
+      api_key_version: anthropicKey.version
     }, null],
     allResults: [result({ results: [repositoryRow()] }), result({ results: [] }), result({ results: [] }), result({ results: [] })]
   });
@@ -289,11 +289,11 @@ test("does not guess a versioned endpoint for a custom provider", async () => {
   });
   const database = createDatabase({
     firstResults: [{
-      ai_base_url: customProvider.baseUrl,
-      ai_model: customProvider.model,
-      ai_api_key_ciphertext: customKey.ciphertext,
-      ai_api_key_nonce: customKey.nonce,
-      ai_api_key_version: customKey.version
+      base_url: customProvider.baseUrl,
+      model: customProvider.model,
+      api_key_ciphertext: customKey.ciphertext,
+      api_key_nonce: customKey.nonce,
+      api_key_version: customKey.version
     }, null],
     allResults: [result({ results: [repositoryRow()] }), result({ results: [] }), result({ results: [] }), result({ results: [] })]
   });
@@ -877,11 +877,11 @@ test("a merge-without-review reply to a multi-issue escalation skips the automat
 
 function providerRow() {
   return {
-    ai_base_url: provider.baseUrl,
-    ai_model: provider.model,
-    ai_api_key_ciphertext: encryptedProviderKey.ciphertext,
-    ai_api_key_nonce: encryptedProviderKey.nonce,
-    ai_api_key_version: encryptedProviderKey.version
+    base_url: provider.baseUrl,
+    model: provider.model,
+    api_key_ciphertext: encryptedProviderKey.ciphertext,
+    api_key_nonce: encryptedProviderKey.nonce,
+    api_key_version: encryptedProviderKey.version
   };
 }
 

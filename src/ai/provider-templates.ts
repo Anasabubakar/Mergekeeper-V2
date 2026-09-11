@@ -30,6 +30,13 @@ export const AI_PROVIDER_TEMPLATES: readonly AiProviderTemplate[] = [
     baseUrl: "https://api.hcnsec.cn/v1",
     defaultModel: "DeepSeek-V4-Pro",
     responseFormat: "openai_chat"
+  },
+  {
+    id: "anthropic",
+    name: "Anthropic Claude",
+    baseUrl: "https://api.anthropic.com/v1",
+    defaultModel: "claude-opus-5",
+    responseFormat: "anthropic_messages"
   }
 ];
 

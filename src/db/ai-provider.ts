@@ -33,21 +33,43 @@ export interface AiProviderStatus {
   templateId?: string | null;
 }
 
-export type AiProviderSetupSession =
-  | { stage: "base_url"; baseUrl: null; model: null; expiresAt: string }
-  | { stage: "model"; baseUrl: string; model: null; expiresAt: string }
-  | { stage: "api_key"; baseUrl: string; model: string; responseFormat?: AiResponseFormat; templateId?: string | null; expiresAt: string };
-
-interface AiProviderRow {
-  ai_base_url: string | null;
-  ai_model: string | null;
-  ai_api_key_ciphertext: string | null;
-  ai_api_key_nonce: string | null;
-  ai_api_key_version: number | null;
-  ai_response_format: AiResponseFormat | null;
-  ai_provider_template: string | null;
+/** One configured provider, decrypted and ready to call. Priority 1 is the primary. */
+export interface AiProviderRecord extends AiProviderConfig {
+  id: number;
+  priority: number;
+  label: string | null;
+  enabled: boolean;
 }
 
+/** Bounds how long a single review can spend failing over before it gives up. */
+export const MAX_PROVIDERS_PER_MAINTAINER = 5;
+
+/** Whether the wizard in flight replaces the primary provider or appends a fallback. */
+export type AiProviderSetupIntent = "replace_primary" | "add";
+
+export type AiProviderSetupSession =
+  | { stage: "base_url"; baseUrl: null; model: null; intent: AiProviderSetupIntent; expiresAt: string }
+  | { stage: "model"; baseUrl: string; model: null; intent: AiProviderSetupIntent; expiresAt: string }
+  | { stage: "api_key"; baseUrl: string; model: string; responseFormat?: AiResponseFormat; templateId?: string | null; intent: AiProviderSetupIntent; expiresAt: string };
+
+interface AiProviderRow {
+  id: number;
+  priority: number;
+  label: string | null;
+  base_url: string;
+  model: string;
+  api_key_ciphertext: string;
+  api_key_nonce: string;
+  api_key_version: number;
+  response_format: AiResponseFormat | null;
+  provider_template: string | null;
+  enabled: number;
+}
+
+const PROVIDER_COLUMNS =
+  "id, priority, label, base_url, model, api_key_ciphertext, api_key_nonce, api_key_version, response_format, provider_template, enabled";
+
+/** Replaces the maintainer's primary (priority 1) provider, leaving any fallbacks intact. */
 export async function configureAiProvider(
   database: D1Database,
   maintainerId: number,
@@ -63,26 +85,31 @@ export async function configureAiProvider(
 
   const result = await database
     .prepare(
-      `UPDATE maintainers
-       SET ai_base_url = ?,
-           ai_model = ?,
-           ai_response_format = ?,
-           ai_provider_template = ?,
-           ai_api_key_ciphertext = ?,
-           ai_api_key_nonce = ?,
-           ai_api_key_version = ?,
-           updated_at = CURRENT_TIMESTAMP
-       WHERE id = ?`
+      `INSERT INTO ai_providers (
+         maintainer_id, priority, base_url, model, response_format, provider_template,
+         api_key_ciphertext, api_key_nonce, api_key_version
+       )
+       VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (maintainer_id, priority) DO UPDATE SET
+         base_url = excluded.base_url,
+         model = excluded.model,
+         response_format = excluded.response_format,
+         provider_template = excluded.provider_template,
+         api_key_ciphertext = excluded.api_key_ciphertext,
+         api_key_nonce = excluded.api_key_nonce,
+         api_key_version = excluded.api_key_version,
+         enabled = 1,
+         updated_at = CURRENT_TIMESTAMP`
     )
     .bind(
+      maintainerId,
       baseUrl,
       model,
       responseFormat,
       templateId,
       encrypted.ciphertext,
       encrypted.nonce,
-      encrypted.version,
-      maintainerId
+      encrypted.version
     )
     .run();
 
@@ -93,11 +120,236 @@ export async function configureAiProvider(
   return { baseUrl, model, ...(responseFormat === "openai_chat" && templateId === null ? {} : { responseFormat, templateId }) };
 }
 
+/**
+ * Appends a fallback provider after the ones already configured. Reviews walk this list in
+ * priority order, so a rate-limited or offline primary no longer fails the whole review.
+ */
+export async function addAiProvider(
+  database: D1Database,
+  maintainerId: number,
+  input: AiProviderConfigInput & { label?: string | null }
+): Promise<AiProviderStatus | null> {
+  assertMaintainerId(maintainerId);
+  const { baseUrl, model, responseFormat, templateId } = normalizeAiProviderDetails(input);
+  const apiKey = normalizeApiKey(input.apiKey);
+  const encrypted = await encryptProviderApiKey(apiKey, {
+    maintainerId,
+    encryptionKey: input.encryptionKey
+  });
+
+  const existing = await database
+    .prepare("SELECT COUNT(*) AS total, COALESCE(MAX(priority), 0) AS max_priority FROM ai_providers WHERE maintainer_id = ?")
+    .bind(maintainerId)
+    .first<{ total: number; max_priority: number }>();
+
+  if (existing !== null && existing.total >= MAX_PROVIDERS_PER_MAINTAINER) {
+    throw new TypeError("At most " + MAX_PROVIDERS_PER_MAINTAINER + " AI providers can be configured");
+  }
+
+  const result = await database
+    .prepare(
+      `INSERT INTO ai_providers (
+         maintainer_id, priority, label, base_url, model, response_format, provider_template,
+         api_key_ciphertext, api_key_nonce, api_key_version
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      maintainerId,
+      (existing?.max_priority ?? 0) + 1,
+      input.label ?? null,
+      baseUrl,
+      model,
+      responseFormat,
+      templateId,
+      encrypted.ciphertext,
+      encrypted.nonce,
+      encrypted.version
+    )
+    .run();
+
+  if (result.meta.changes !== 1) {
+    return null;
+  }
+
+  return { baseUrl, model, ...(responseFormat === "openai_chat" && templateId === null ? {} : { responseFormat, templateId }) };
+}
+
+/**
+ * Every usable provider for this maintainer, decrypted and in fallback order. The review
+ * pipeline tries these one after another; an empty list means AI review is unconfigured.
+ */
+export async function listAiProviders(
+  database: D1Database,
+  maintainerId: number,
+  encryptionKey: string
+): Promise<AiProviderRecord[]> {
+  assertMaintainerId(maintainerId);
+
+  const result = await database
+    .prepare(
+      `SELECT ${PROVIDER_COLUMNS}
+       FROM ai_providers
+       WHERE maintainer_id = ? AND enabled = 1
+       ORDER BY priority ASC`
+    )
+    .bind(maintainerId)
+    .all<AiProviderRow>();
+
+  const providers: AiProviderRecord[] = [];
+
+  for (const row of result.results ?? []) {
+    providers.push({
+      id: row.id,
+      priority: row.priority,
+      label: row.label,
+      enabled: row.enabled === 1,
+      baseUrl: row.base_url,
+      model: row.model,
+      apiKey: await decryptProviderApiKey(
+        { ciphertext: row.api_key_ciphertext, nonce: row.api_key_nonce, version: row.api_key_version },
+        { maintainerId, encryptionKey }
+      ),
+      responseFormat: row.response_format ?? "openai_chat",
+      templateId: row.provider_template
+    });
+  }
+
+  return providers;
+}
+
+/** Provider list for display; no API keys are decrypted. */
+export async function listAiProviderStatuses(
+  database: D1Database,
+  maintainerId: number
+): Promise<Array<AiProviderStatus & { id: number; priority: number; label: string | null; enabled: boolean }>> {
+  assertMaintainerId(maintainerId);
+
+  const result = await database
+    .prepare(
+      `SELECT ${PROVIDER_COLUMNS}
+       FROM ai_providers
+       WHERE maintainer_id = ?
+       ORDER BY priority ASC`
+    )
+    .bind(maintainerId)
+    .all<AiProviderRow>();
+
+  return (result.results ?? []).map((row) => ({
+    id: row.id,
+    priority: row.priority,
+    label: row.label,
+    enabled: row.enabled === 1,
+    baseUrl: row.base_url,
+    model: row.model,
+    responseFormat: row.response_format ?? "openai_chat",
+    templateId: row.provider_template
+  }));
+}
+
+export async function removeAiProvider(
+  database: D1Database,
+  maintainerId: number,
+  providerId: number
+): Promise<boolean> {
+  assertMaintainerId(maintainerId);
+  assertMaintainerId(providerId);
+
+  const result = await database
+    .prepare("DELETE FROM ai_providers WHERE maintainer_id = ? AND id = ?")
+    .bind(maintainerId, providerId)
+    .run();
+
+  if (result.meta.changes !== 1) {
+    return false;
+  }
+
+  await renumberAiProviderPriorities(database, maintainerId);
+  return true;
+}
+
+export async function setAiProviderEnabled(
+  database: D1Database,
+  maintainerId: number,
+  providerId: number,
+  enabled: boolean
+): Promise<boolean> {
+  assertMaintainerId(maintainerId);
+  assertMaintainerId(providerId);
+
+  const result = await database
+    .prepare(
+      `UPDATE ai_providers SET enabled = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE maintainer_id = ? AND id = ?`
+    )
+    .bind(enabled ? 1 : 0, maintainerId, providerId)
+    .run();
+
+  return result.meta.changes === 1;
+}
+
+/**
+ * Rewrites the fallback order. Priorities are shifted out of range first because
+ * (maintainer_id, priority) is unique, so an in-place swap would collide mid-update.
+ */
+export async function reorderAiProviders(
+  database: D1Database,
+  maintainerId: number,
+  orderedProviderIds: number[]
+): Promise<boolean> {
+  assertMaintainerId(maintainerId);
+
+  const owned = await database
+    .prepare("SELECT id FROM ai_providers WHERE maintainer_id = ? ORDER BY priority ASC")
+    .bind(maintainerId)
+    .all<{ id: number }>();
+  const ownedIds = (owned.results ?? []).map((row) => row.id);
+
+  if (
+    orderedProviderIds.length !== ownedIds.length ||
+    new Set(orderedProviderIds).size !== orderedProviderIds.length ||
+    !orderedProviderIds.every((id) => ownedIds.includes(id))
+  ) {
+    return false;
+  }
+
+  const statements = [
+    ...orderedProviderIds.map((id, index) =>
+      database
+        .prepare("UPDATE ai_providers SET priority = ?, updated_at = CURRENT_TIMESTAMP WHERE maintainer_id = ? AND id = ?")
+        .bind(-(index + 1), maintainerId, id)
+    ),
+    ...orderedProviderIds.map((id, index) =>
+      database
+        .prepare("UPDATE ai_providers SET priority = ?, updated_at = CURRENT_TIMESTAMP WHERE maintainer_id = ? AND id = ?")
+        .bind(index + 1, maintainerId, id)
+    )
+  ];
+
+  await database.batch(statements);
+  return true;
+}
+
+async function renumberAiProviderPriorities(database: D1Database, maintainerId: number): Promise<void> {
+  const remaining = await database
+    .prepare("SELECT id FROM ai_providers WHERE maintainer_id = ? ORDER BY priority ASC")
+    .bind(maintainerId)
+    .all<{ id: number }>();
+  const ids = (remaining.results ?? []).map((row) => row.id);
+
+  if (ids.length === 0) {
+    return;
+  }
+
+  await reorderAiProviders(database, maintainerId, ids);
+}
+
 export async function createAiProviderSetup(
   database: D1Database,
   maintainerId: number,
   input: Pick<AiProviderStatus, "baseUrl" | "model"> & Partial<Pick<AiProviderStatus, "responseFormat" | "templateId">>,
-  now = new Date()
+  now = new Date(),
+  intent: AiProviderSetupIntent = "replace_primary"
 ): Promise<Extract<AiProviderSetupSession, { stage: "api_key" }>> {
   assertMaintainerId(maintainerId);
   assertValidDate(now);
@@ -106,28 +358,30 @@ export async function createAiProviderSetup(
 
   await database
     .prepare(
-      `INSERT INTO ai_provider_setup_sessions (maintainer_id, stage, base_url, model, response_format, template_id, expires_at)
-       VALUES (?, 'api_key', ?, ?, ?, ?, ?)
+      `INSERT INTO ai_provider_setup_sessions (maintainer_id, stage, base_url, model, response_format, template_id, intent, expires_at)
+       VALUES (?, 'api_key', ?, ?, ?, ?, ?, ?)
        ON CONFLICT (maintainer_id) DO UPDATE SET
          stage = excluded.stage,
          base_url = excluded.base_url,
          model = excluded.model,
          response_format = excluded.response_format,
          template_id = excluded.template_id,
+         intent = excluded.intent,
          expires_at = excluded.expires_at,
          updated_at = CURRENT_TIMESTAMP`
     )
-    .bind(maintainerId, baseUrl, model, responseFormat, templateId, expiresAt)
+    .bind(maintainerId, baseUrl, model, responseFormat, templateId, intent, expiresAt)
     .run();
 
-  return { stage: "api_key", baseUrl, model, ...(responseFormat === "openai_chat" && templateId === null ? {} : { responseFormat, templateId }), expiresAt };
+  return { stage: "api_key", baseUrl, model, ...(responseFormat === "openai_chat" && templateId === null ? {} : { responseFormat, templateId }), intent, expiresAt };
 }
 
 export async function createAiProviderTemplateSetup(
   database: D1Database,
   maintainerId: number,
   input: Pick<AiProviderStatus, "baseUrl"> & Partial<Pick<AiProviderStatus, "responseFormat" | "templateId">>,
-  now = new Date()
+  now = new Date(),
+  intent: AiProviderSetupIntent = "replace_primary"
 ): Promise<Extract<AiProviderSetupSession, { stage: "model" }>> {
   assertMaintainerId(maintainerId);
   assertValidDate(now);
@@ -138,27 +392,29 @@ export async function createAiProviderTemplateSetup(
 
   await database
     .prepare(
-      `INSERT INTO ai_provider_setup_sessions (maintainer_id, stage, base_url, model, response_format, template_id, expires_at)
-       VALUES (?, 'model', ?, NULL, ?, ?, ?)
+      `INSERT INTO ai_provider_setup_sessions (maintainer_id, stage, base_url, model, response_format, template_id, intent, expires_at)
+       VALUES (?, 'model', ?, NULL, ?, ?, ?, ?)
        ON CONFLICT (maintainer_id) DO UPDATE SET
          stage = excluded.stage,
          base_url = excluded.base_url,
          model = NULL,
          response_format = excluded.response_format,
          template_id = excluded.template_id,
+         intent = excluded.intent,
          expires_at = excluded.expires_at,
          updated_at = CURRENT_TIMESTAMP`
     )
-    .bind(maintainerId, baseUrl, responseFormat, templateId, expiresAt)
+    .bind(maintainerId, baseUrl, responseFormat, templateId, intent, expiresAt)
     .run();
 
-  return { stage: "model", baseUrl, model: null, expiresAt };
+  return { stage: "model", baseUrl, model: null, intent, expiresAt };
 }
 
 export async function createCustomAiProviderSetup(
   database: D1Database,
   maintainerId: number,
-  now = new Date()
+  now = new Date(),
+  intent: AiProviderSetupIntent = "replace_primary"
 ): Promise<Extract<AiProviderSetupSession, { stage: "base_url" }>> {
   assertMaintainerId(maintainerId);
   assertValidDate(now);
@@ -166,21 +422,22 @@ export async function createCustomAiProviderSetup(
 
   await database
     .prepare(
-      `INSERT INTO ai_provider_setup_sessions (maintainer_id, stage, base_url, model, response_format, template_id, expires_at)
-       VALUES (?, 'base_url', NULL, NULL, 'openai_chat', NULL, ?)
+      `INSERT INTO ai_provider_setup_sessions (maintainer_id, stage, base_url, model, response_format, template_id, intent, expires_at)
+       VALUES (?, 'base_url', NULL, NULL, 'openai_chat', NULL, ?, ?)
        ON CONFLICT (maintainer_id) DO UPDATE SET
          stage = excluded.stage,
          base_url = NULL,
          model = NULL,
          response_format = 'openai_chat',
          template_id = NULL,
+         intent = excluded.intent,
          expires_at = excluded.expires_at,
          updated_at = CURRENT_TIMESTAMP`
     )
-    .bind(maintainerId, expiresAt)
+    .bind(maintainerId, intent, expiresAt)
     .run();
 
-  return { stage: "base_url", baseUrl: null, model: null, expiresAt };
+  return { stage: "base_url", baseUrl: null, model: null, intent, expiresAt };
 }
 
 export async function setAiProviderSetupBaseUrl(
@@ -235,7 +492,7 @@ export async function findActiveAiProviderSetup(
 
   const row = await database
     .prepare(
-      `SELECT stage, base_url, model, response_format, template_id, expires_at
+      `SELECT stage, base_url, model, response_format, template_id, intent, expires_at
        FROM ai_provider_setup_sessions
        WHERE maintainer_id = ?
          AND expires_at > ?`
@@ -247,6 +504,7 @@ export async function findActiveAiProviderSetup(
       model: string | null;
       response_format: AiResponseFormat | null;
       template_id: string | null;
+      intent: AiProviderSetupIntent | null;
       expires_at: string;
     }>();
 
@@ -254,12 +512,14 @@ export async function findActiveAiProviderSetup(
     return null;
   }
 
+  const intent = row.intent ?? "replace_primary";
+
   if (row.stage === "base_url" && row.base_url === null && row.model === null) {
-    return { stage: row.stage, baseUrl: null, model: null, expiresAt: row.expires_at };
+    return { stage: row.stage, baseUrl: null, model: null, intent, expiresAt: row.expires_at };
   }
 
   if (row.stage === "model" && row.base_url !== null && row.model === null) {
-    return { stage: row.stage, baseUrl: row.base_url, model: null, expiresAt: row.expires_at };
+    return { stage: row.stage, baseUrl: row.base_url, model: null, intent, expiresAt: row.expires_at };
   }
 
   if (row.stage === "api_key" && row.base_url !== null && row.model !== null) {
@@ -269,6 +529,7 @@ export async function findActiveAiProviderSetup(
       model: row.model,
       responseFormat: row.response_format ?? "openai_chat",
       templateId: row.template_id ?? null,
+      intent,
       expiresAt: row.expires_at
     };
   }
@@ -294,14 +555,14 @@ export async function getAiProviderStatus(
 ): Promise<AiProviderStatus | null> {
   const row = await findAiProviderRow(database, maintainerId);
 
-  if (row === null || !hasAiProviderConfiguration(row)) {
+  if (row === null) {
     return null;
   }
 
   return {
-    baseUrl: row.ai_base_url,
-    model: row.ai_model,
-    ...(row.ai_response_format !== "openai_chat" || row.ai_provider_template !== null ? { responseFormat: row.ai_response_format ?? "openai_chat", templateId: row.ai_provider_template ?? null } : {})
+    baseUrl: row.base_url,
+    model: row.model,
+    ...(row.response_format !== "openai_chat" || row.provider_template !== null ? { responseFormat: row.response_format ?? "openai_chat", templateId: row.provider_template ?? null } : {})
   };
 }
 
@@ -312,27 +573,28 @@ export async function loadAiProviderConfig(
 ): Promise<AiProviderConfig | null> {
   const row = await findAiProviderRow(database, maintainerId);
 
-  if (row === null || !hasAiProviderConfiguration(row)) {
+  if (row === null) {
     return null;
   }
 
   const apiKey = await decryptProviderApiKey(
     {
-      ciphertext: row.ai_api_key_ciphertext,
-      nonce: row.ai_api_key_nonce,
-      version: row.ai_api_key_version
+      ciphertext: row.api_key_ciphertext,
+      nonce: row.api_key_nonce,
+      version: row.api_key_version
     },
     { maintainerId, encryptionKey }
   );
 
   return {
-    baseUrl: row.ai_base_url,
-    model: row.ai_model,
+    baseUrl: row.base_url,
+    model: row.model,
     apiKey,
-    ...(row.ai_response_format !== "openai_chat" || row.ai_provider_template !== null ? { responseFormat: row.ai_response_format ?? "openai_chat", templateId: row.ai_provider_template ?? null } : {})
+    ...(row.response_format !== "openai_chat" || row.provider_template !== null ? { responseFormat: row.response_format ?? "openai_chat", templateId: row.provider_template ?? null } : {})
   };
 }
 
+/** Disconnects AI review entirely, fallbacks included. */
 export async function clearAiProviderConfig(
   database: D1Database,
   maintainerId: number
@@ -340,24 +602,14 @@ export async function clearAiProviderConfig(
   assertMaintainerId(maintainerId);
 
   const result = await database
-    .prepare(
-      `UPDATE maintainers
-       SET ai_base_url = NULL,
-           ai_model = NULL,
-           ai_response_format = NULL,
-           ai_provider_template = NULL,
-           ai_api_key_ciphertext = NULL,
-           ai_api_key_nonce = NULL,
-           ai_api_key_version = NULL,
-           updated_at = CURRENT_TIMESTAMP
-       WHERE id = ?`
-    )
+    .prepare("DELETE FROM ai_providers WHERE maintainer_id = ?")
     .bind(maintainerId)
     .run();
 
-  return result.meta.changes === 1;
+  return result.meta.changes >= 1;
 }
 
+/** The primary (priority 1) provider, or the next enabled one if the primary was disabled. */
 async function findAiProviderRow(
   database: D1Database,
   maintainerId: number
@@ -366,38 +618,14 @@ async function findAiProviderRow(
 
   return database
     .prepare(
-      `SELECT ai_base_url, ai_model, ai_api_key_ciphertext, ai_api_key_nonce, ai_api_key_version, ai_response_format, ai_provider_template
-       FROM maintainers
-       WHERE id = ?`
+      `SELECT ${PROVIDER_COLUMNS}
+       FROM ai_providers
+       WHERE maintainer_id = ? AND enabled = 1
+       ORDER BY priority ASC
+       LIMIT 1`
     )
     .bind(maintainerId)
     .first<AiProviderRow>();
-}
-
-function hasAiProviderConfiguration(row: AiProviderRow): row is AiProviderRow & {
-  ai_base_url: string;
-  ai_model: string;
-  ai_api_key_ciphertext: string;
-  ai_api_key_nonce: string;
-  ai_api_key_version: number;
-} {
-  const values = [
-    row.ai_base_url,
-    row.ai_model,
-    row.ai_api_key_ciphertext,
-    row.ai_api_key_nonce,
-    row.ai_api_key_version
-  ];
-
-  if (values.every((value) => value === null)) {
-    return false;
-  }
-
-  if (values.some((value) => value === null)) {
-    throw new Error("AI provider configuration is incomplete");
-  }
-
-  return true;
 }
 
 export function normalizeAiProviderDetails(input: Pick<AiProviderStatus, "baseUrl" | "model"> & Partial<Pick<AiProviderStatus, "responseFormat" | "templateId">>): AiProviderStatus {

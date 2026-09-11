@@ -52,7 +52,15 @@ export async function sendTelegramHelp({
       "In a group: /mergekeeper_on or /mergekeeper_off",
       "Review in a group: @MergeKeeperBot <PR link> [more PR links]",
       "/connect - Connect a GitHub installation",
-      "/help - Show this guide"
+      "/help - Show this guide",
+      "",
+      "On GitHub: comment @MergeKeeperBot review on a PR to ask for a fresh review",
+      "",
+      "First-time contributors: GitHub holds their first workflow run until it is approved.",
+      "To let me approve these for you, set Actions to Read and write at",
+      "github.com/settings/apps → your app → Permissions, then accept the update at",
+      "github.com/settings/installations. Until then, approve it in the repository's",
+      "Actions tab. Approving runs a new contributor's code in CI before you have read it."
     ].join("\n"),
     replyMarkup: {
       inline_keyboard: [

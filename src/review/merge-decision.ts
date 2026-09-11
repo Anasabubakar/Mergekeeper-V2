@@ -20,7 +20,7 @@ import {
   createGitHubPullRequestReview,
   upsertGitHubIssueComment
 } from "../github/review-client.ts";
-import { sendTelegramMessage } from "../telegram/bot-api.ts";
+import { sendPullRequestNotification } from "../telegram/pr-notify.ts";
 import {
   formatGitHubMergeComment,
   formatTelegramPreMergeStatus
@@ -226,9 +226,12 @@ export async function evaluateMergeDecision({
       return "held";
     }
 
-    await sendTelegramMessage({
+    await sendPullRequestNotification({
+      database,
       token: telegramToken,
-      chatId: telegramUserId,
+      maintainerTelegramUserId: telegramUserId,
+      repoId: repository.id,
+      pullRequestNumber: pullRequest.pr_number,
       text: formatTelegramPreMergeStatus({
         repository: repository.full_name,
         pullRequestNumber: pullRequest.pr_number,
@@ -236,7 +239,7 @@ export async function evaluateMergeDecision({
         reviewSummary,
         ciNote: ignoredCiFailures.length === 0 ? undefined : "Vercel authorization ignored"
       }),
-      fetcher: telegramFetcher
+      telegramFetcher
     });
 
     // Only refresh the branch if GitHub actually rejects the merge for being stale -
@@ -316,9 +319,12 @@ export async function evaluateMergeDecision({
 
       try {
         const unbypassableNote = describeUnbypassableMergeFailure(merge.message);
-        await sendTelegramMessage({
+        await sendPullRequestNotification({
+          database,
           token: telegramToken,
-          chatId: telegramUserId,
+          maintainerTelegramUserId: telegramUserId,
+          repoId: repository.id,
+          pullRequestNumber: pullRequest.pr_number,
           text:
             "\u26a0\ufe0f Merge blocked \u2014 " +
             repository.full_name +
@@ -327,7 +333,7 @@ export async function evaluateMergeDecision({
             "\n" +
             merge.message +
             (unbypassableNote === null ? "" : "\n" + unbypassableNote),
-          fetcher: telegramFetcher
+          telegramFetcher
         });
       } catch (error) {
         console.error(
@@ -425,9 +431,12 @@ export async function evaluateMergeDecision({
     });
 
     try {
-      await sendTelegramMessage({
+      await sendPullRequestNotification({
+        database,
         token: telegramToken,
-        chatId: telegramUserId,
+        maintainerTelegramUserId: telegramUserId,
+        repoId: repository.id,
+        pullRequestNumber: pullRequest.pr_number,
         text:
           "\u26a0\ufe0f Decision failed \u2014 " +
           repository.full_name +
@@ -436,7 +445,7 @@ export async function evaluateMergeDecision({
           "\n" + failureReason +
           (unbypassableNote === null ? "" : "\n" + unbypassableNote) +
           "\nActionable details were posted on the PR.",
-        fetcher: telegramFetcher
+        telegramFetcher
       });
     } catch (notificationError) {
       console.error(

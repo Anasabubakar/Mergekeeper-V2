@@ -238,7 +238,10 @@ test("sends the digest, merges, and posts point eligibility for the recorded ass
   assert.deepEqual(await mergeRequest.json(), { sha: "abc123", merge_method: "squash" });
   const commentRequest = requests.find((request) => request.url.endsWith("/issues/73/comments"));
   assert.match((await commentRequest.json()).body, /Point eligible: @octocat/);
-  assert.deepEqual(database.statements[4].bindings, ["merged", 7, 19, 777888]);
+  // Found by shape: the notification fan-out reads pr_review_origins mid-sequence, so a
+  // positional index here would shift whenever the notification path changes.
+  const statusUpdate = database.statements.find((statement) => statement.bindings[0] === "merged");
+  assert.deepEqual(statusUpdate.bindings, ["merged", 7, 19, 777888]);
 });
 
 test("automatically updates an out-of-date branch instead of waiting", async () => {

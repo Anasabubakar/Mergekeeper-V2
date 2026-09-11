@@ -10,10 +10,17 @@ const MERGEKEEPER_USER_AGENT = "MergeKeeper/2";
 export type ReviewScope = "in_scope" | "out_of_scope";
 export type ReviewVerdict = "clean" | "needs_changes";
 
+export type ReviewSeverity = "blocking" | "suggestion";
+
 export interface ReviewFinding {
   path: string | null;
   line: number | null;
   message: string;
+  severity: ReviewSeverity;
+  /** What to change, concretely - null when the model did not supply one. */
+  suggestedFix: string | null;
+  /** Self-contained instruction the author can paste into their own coding agent. */
+  agentPrompt: string | null;
 }
 
 export interface PullRequestReviewResult {
@@ -73,9 +80,8 @@ export async function reviewPullRequest({
       method: "POST",
       headers: {
         accept: "application/json",
-        authorization: "Bearer " + provider.apiKey,
+        ...providerAuthHeaders(provider.apiKey, responseFormat),
         "content-type": "application/json",
-        ...(responseFormat === "anthropic_messages" ? { "anthropic-version": "2023-06-01" } : {}),
         "user-agent": MERGEKEEPER_USER_AGENT
       },
       body: JSON.stringify(responseFormat === "anthropic_messages"
@@ -148,9 +154,8 @@ export async function composeGroupVerdict({
       method: "POST",
       headers: {
         accept: "application/json",
-        authorization: "Bearer " + provider.apiKey,
+        ...providerAuthHeaders(provider.apiKey, responseFormat),
         "content-type": "application/json",
-        ...(responseFormat === "anthropic_messages" ? { "anthropic-version": "2023-06-01" } : {}),
         "user-agent": MERGEKEEPER_USER_AGENT
       },
       body: JSON.stringify(responseFormat === "anthropic_messages"
@@ -176,6 +181,18 @@ function isMergedStatus(status: string): boolean {
   return status === "merged" || status === "merged_by_maintainer";
 }
 
+/**
+ * Anthropic authenticates API keys with x-api-key, not a bearer token - sending Bearer
+ * against api.anthropic.com fails with 401 no matter how well-formed the body is.
+ * OpenAI-compatible endpoints keep the usual Authorization header.
+ */
+function providerAuthHeaders(apiKey: string, responseFormat: "openai_chat" | "anthropic_messages"): Record<string, string> {
+  if (responseFormat === "anthropic_messages") {
+    return { "x-api-key": apiKey, "anthropic-version": "2023-06-01" };
+  }
+  return { authorization: "Bearer " + apiKey };
+}
+
 function buildSystemPrompt(reviewStrictness: ReviewStrictness): string {
   const strictnessInstruction =
     reviewStrictness === "strict"
@@ -189,8 +206,11 @@ function buildSystemPrompt(reviewStrictness: ReviewStrictness): string {
     "Treat unrelated changes as out of scope. Treat correctness, security, regressions, or missing required tests as changes needed.",
     strictnessInstruction,
     "Do not invent repository facts. Do not approve when the supplied evidence is insufficient.",
+    "Write for the contributor who opened the PR. For every finding, say what is wrong, why it matters, and what to change.",
     "Return exactly one JSON object with no markdown or surrounding text.",
-    'Schema: {"scope":"in_scope"|"out_of_scope","verdict":"clean"|"needs_changes","summary":"one concise sentence","findings":[{"path":string|null,"line":positive integer|null,"message":"specific actionable finding"}]}',
+    'Schema: {"scope":"in_scope"|"out_of_scope","verdict":"clean"|"needs_changes","summary":"two or three sentences on what this PR does and what stands in the way of merging","findings":[{"path":string|null,"line":positive integer|null,"severity":"blocking"|"suggestion","message":"what is wrong here and why it matters","suggestedFix":"the concrete change to make","agentPrompt":"a self-contained instruction the author can paste into their own AI coding agent"}]}',
+    'severity is "blocking" when the finding must be resolved before merge, and "suggestion" when it would improve the change but does not block it.',
+    "agentPrompt must stand alone: name the file and line, state the required change, and give enough context to act on without seeing this review. Do not address the reader as \"you\" or refer to \"the review\".",
     "When scope is out_of_scope, verdict must be needs_changes. When the review is clean, findings must be empty."
   ].join("\n");
 }
@@ -295,8 +315,22 @@ function validateFinding(value: unknown): ReviewFinding {
   return {
     path,
     line: line as number | null,
-    message: message.trim()
+    message: message.trim(),
+    // A fallback provider may be a weaker model that ignores the richer fields; the
+    // comment degrades to the bare finding rather than failing the whole review.
+    severity: value.severity === "blocking" || value.severity === "suggestion" ? value.severity : "blocking",
+    suggestedFix: optionalFindingText(value.suggestedFix),
+    agentPrompt: optionalFindingText(value.agentPrompt)
   };
+}
+
+function optionalFindingText(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+
+  const text = value.trim();
+  return text.length === 0 || text.length > 4000 ? null : text;
 }
 
 function providerErrorDetail(payload: Record<string, unknown> | null): string {

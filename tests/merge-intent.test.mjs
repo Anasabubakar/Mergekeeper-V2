@@ -186,7 +186,10 @@ test("refreshes the branches of PRs left stale by a merge", async () => {
     telegramToken: "123:test",
     chatIdFallback: 6276900263,
     githubFetcher: githubFetcher(github, { mergeableState: "behind" }),
-    telegramFetcher: telegramFetcher([])
+    telegramFetcher: telegramFetcher([]),
+    // Pinned to the fixture's clock: reading the wall clock here made this test start
+    // failing once real time passed the intents' hardcoded expiry.
+    now: NOW
   });
 
   const updated = github.filter((request) => request.url.endsWith("/update-branch")).map((request) => request.url);

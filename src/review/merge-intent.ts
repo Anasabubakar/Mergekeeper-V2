@@ -13,6 +13,7 @@ import {
 } from "../github/merge-client.ts";
 import { formatTelegramMergeQueueSummary } from "../messages/templates.ts";
 import { sendTelegramMessage } from "../telegram/bot-api.ts";
+import { sendPullRequestNotification } from "../telegram/pr-notify.ts";
 
 /** Merge attempts before an intent is abandoned, so a persistently rejected PR cannot spin. */
 export const MAX_MERGE_ATTEMPTS = 6;
@@ -92,7 +93,8 @@ export async function kickPendingMergeIntents({
   telegramToken,
   chatIdFallback,
   githubFetcher,
-  telegramFetcher
+  telegramFetcher,
+  now = new Date()
 }: {
   database: D1Database;
   maintainerId: number;
@@ -103,6 +105,7 @@ export async function kickPendingMergeIntents({
   chatIdFallback: number;
   githubFetcher?: typeof fetch;
   telegramFetcher?: typeof fetch;
+  now?: Date;
 }): Promise<void> {
   let intents: MergeIntentRow[];
 
@@ -117,10 +120,10 @@ export async function kickPendingMergeIntents({
     return;
   }
 
-  const now = Date.now();
+  const expiryCutoff = now.getTime();
   const candidates = intents
     .filter((intent) => intent.pr_number !== excludePrNumber)
-    .filter((intent) => Date.parse(intent.expires_at) > now)
+    .filter((intent) => Date.parse(intent.expires_at) > expiryCutoff)
     .slice(0, MAX_KICKS_PER_MERGE);
 
   for (const intent of candidates) {
@@ -245,14 +248,34 @@ export async function notifyBestEffort({
   token,
   chatId,
   text,
-  fetcher
+  fetcher,
+  database,
+  repoId,
+  pullRequestNumber
 }: {
   token: string;
   chatId: number;
   text: string;
   fetcher?: typeof fetch;
+  database?: D1Database;
+  repoId?: number;
+  pullRequestNumber?: number;
 }): Promise<void> {
   try {
+    // When the PR's review was requested from a Telegram group, that group hears the
+    // outcome too - otherwise it only ever learns that a review started.
+    if (database !== undefined && repoId !== undefined && pullRequestNumber !== undefined) {
+      await sendPullRequestNotification({
+        database,
+        token,
+        maintainerTelegramUserId: chatId,
+        repoId,
+        pullRequestNumber,
+        text,
+        telegramFetcher: fetcher
+      });
+      return;
+    }
     await sendTelegramMessage({ token, chatId, text, fetcher });
   } catch (error) {
     console.error(JSON.stringify({

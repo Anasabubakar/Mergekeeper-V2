@@ -21,7 +21,7 @@ import {
   type MergeIntentRow,
   type PullRequestEventRow
 } from "../db/operations.ts";
-import { loadAiProviderConfig } from "../db/ai-provider.ts";
+import { listAiProviders } from "../db/ai-provider.ts";
 import { determineAssignmentStatus } from "../review/assignment-status.ts";
 import {
   fingerprintNotification,
@@ -31,14 +31,17 @@ import {
 } from "../messages/templates.ts";
 import {
   AiProviderError,
-  reviewPullRequest,
   type PullRequestReviewResult
 } from "../review/llm-review.ts";
+import { reviewPullRequestWithFallback } from "../review/ai-fallback.ts";
+import { isAuthorizedReviewTrigger, parseReviewTriggerComment } from "./comment-trigger.ts";
+import { approveGitHubWorkflowRun } from "./workflow-run-client.ts";
 import { evaluateMergeDecision, type MergeDecisionOutcome } from "../review/merge-decision.ts";
 import { kickPendingMergeIntents, recordMergeIntent } from "../review/merge-intent.ts";
 import { resumeMergeIntent } from "../review/merge-intent-resume.ts";
 import { sendTelegramMessage } from "../telegram/bot-api.ts";
-import { createGitHubInstallationToken } from "./app-auth.ts";
+import { sendPullRequestNotification } from "../telegram/pr-notify.ts";
+import { createGitHubInstallationToken, GitHubApiError } from "./app-auth.ts";
 import { isDependencyBotHandle } from "./dependency-bot.ts";
 import { getGitHubIssue, type GitHubIssue } from "./issue-client.ts";
 import { extractLinkedIssueNumbers } from "./linked-issues.ts";
@@ -88,6 +91,7 @@ type GitHubWebhookEnv = Pick<Env, "GITHUB_WEBHOOK_SECRET"> &
       | "AI_CONFIG_ENCRYPTION_KEY"
       | "GITHUB_APP_ID"
       | "GITHUB_APP_PRIVATE_KEY"
+      | "GITHUB_APP_SLUG"
       | "KV"
       | "TELEGRAM_BOT_TOKEN"
     >
@@ -234,6 +238,31 @@ export async function handleGitHubWebhook(
     }
   }
 
+  if (handled && event === "issue_comment" && payload.action === "created") {
+    const processing = handleIssueCommentEvent(
+      payload,
+      env,
+      delivery,
+      dependencies.githubFetcher,
+      dependencies.aiFetcher,
+      dependencies.telegramFetcher
+    ).catch((error: unknown) => {
+      console.error(
+        JSON.stringify({
+          log: "github_issue_comment_processing_failed",
+          delivery,
+          message: error instanceof Error ? error.message : "unknown_error"
+        })
+      );
+    });
+
+    if (dependencies.waitUntil === undefined) {
+      await processing;
+    } else {
+      dependencies.waitUntil(processing);
+    }
+  }
+
   if (handled && (event === "installation" || event === "installation_repositories")) {
     const processing = handleInstallationRepositoriesEvent(payload, env).catch(
       (error: unknown) => {
@@ -247,6 +276,30 @@ export async function handleGitHubWebhook(
         );
       }
     );
+
+    if (dependencies.waitUntil === undefined) {
+      await processing;
+    } else {
+      dependencies.waitUntil(processing);
+    }
+  }
+
+  if (handled && event === "workflow_run") {
+    const processing = handleWorkflowRunApprovalEvent(
+      payload,
+      env,
+      delivery,
+      dependencies.githubFetcher,
+      dependencies.telegramFetcher
+    ).catch((error: unknown) => {
+      console.error(
+        JSON.stringify({
+          log: "github_workflow_run_approval_processing_failed",
+          delivery,
+          message: error instanceof Error ? error.message : "unknown_error"
+        })
+      );
+    });
 
     if (dependencies.waitUntil === undefined) {
       await processing;
@@ -386,6 +439,360 @@ function parseInstallationRepositoryIds(value: unknown): number[] {
 
     return repositoryId;
   });
+}
+
+/**
+ * Approves a workflow run GitHub is holding for manual approval.
+ *
+ * GitHub parks a first-time contributor's workflow run until a maintainer approves it, so
+ * CI never starts and the merge decision sits at ci_missing indefinitely - the maintainer
+ * has to notice and click approve before MergeKeeper can do anything.
+ *
+ * Note this deliberately removes the gate GitHub puts there: fork code runs in CI, with
+ * access to whatever the workflow can reach, before a human has looked at the PR.
+ */
+async function handleWorkflowRunApprovalEvent(
+  payload: Record<string, unknown>,
+  env: GitHubWebhookEnv,
+  delivery: string,
+  githubFetcher?: typeof fetch,
+  telegramFetcher?: typeof fetch
+): Promise<void> {
+  if (
+    env.DB === undefined ||
+    env.GITHUB_APP_ID === undefined ||
+    env.GITHUB_APP_PRIVATE_KEY === undefined
+  ) {
+    return;
+  }
+
+  const workflowRun = isRecord(payload.workflow_run) ? payload.workflow_run : null;
+
+  // "action_required" is GitHub's signal for "waiting for a maintainer to approve", which
+  // is distinct from the pass/fail/pending states the CI handler reads.
+  if (workflowRun === null || stringValue(workflowRun.status) !== "action_required") {
+    return;
+  }
+
+  const repository = isRecord(payload.repository) ? payload.repository : null;
+  const installation = isRecord(payload.installation) ? payload.installation : null;
+  const runId = numberValue(workflowRun.id);
+  const repositoryId = numberValue(repository?.id);
+  const installationId = numberValue(installation?.id);
+  const owner = stringValue(isRecord(repository?.owner) ? repository.owner.login : null);
+  const name = stringValue(repository?.name);
+  const fullName = stringValue(repository?.full_name);
+
+  if (runId === null || repositoryId === null || installationId === null || owner === null || name === null || fullName === null) {
+    return;
+  }
+
+  const installationOwner = await findActiveInstallationOwner(env.DB, installationId);
+
+  if (installationOwner === null) {
+    return;
+  }
+
+  const repositoryRow = await findRepositoryByGitHubId(
+    env.DB,
+    installationOwner.maintainerId,
+    repositoryId
+  );
+
+  if (repositoryRow === null || repositoryRow.active !== 1) {
+    return;
+  }
+
+  const deliveryKey = "github:delivery:workflow-approve:" + delivery;
+  if (env.KV !== undefined && (await env.KV.get(deliveryKey)) !== null) {
+    return;
+  }
+
+  if (env.KV !== undefined) {
+    await env.KV.put(deliveryKey, "processing", { expirationTtl: 7 * 24 * 60 * 60 });
+  }
+
+  try {
+    const installationToken = await createGitHubInstallationToken({
+      appId: env.GITHUB_APP_ID,
+      installationId,
+      privateKey: env.GITHUB_APP_PRIVATE_KEY,
+      fetcher: githubFetcher
+    });
+
+    await approveGitHubWorkflowRun({
+      owner,
+      repository: name,
+      runId,
+      token: installationToken.token,
+      fetcher: githubFetcher
+    });
+
+    console.log(JSON.stringify({ log: "workflow_run_auto_approved", repository: fullName, runId }));
+
+    if (env.TELEGRAM_BOT_TOKEN !== undefined) {
+      await sendTelegramMessage({
+        token: env.TELEGRAM_BOT_TOKEN,
+        chatId: installationOwner.telegramUserId,
+        text: "▶️ Approved a waiting workflow run — " + fullName + "\nCI can now run for a first-time contributor's PR.",
+        fetcher: telegramFetcher
+      }).catch(() => undefined);
+    }
+
+    await completeDelivery(env.KV, deliveryKey);
+  } catch (error) {
+    const status = error instanceof GitHubApiError ? error.status : null;
+    console.error(
+      JSON.stringify({
+        log: "workflow_run_approval_failed",
+        delivery,
+        repository: fullName,
+        runId,
+        status,
+        message: error instanceof Error ? error.message : "unknown_error"
+      })
+    );
+
+    // A 403/404 here means the App cannot approve runs yet. Silently logging would leave
+    // the maintainer waiting on a PR that never starts CI and no reason why, so tell them
+    // what to grant - and how to unblock this PR in the meantime.
+    if ((status === 403 || status === 404) && env.TELEGRAM_BOT_TOKEN !== undefined) {
+      await notifyWorkflowApprovalSetup({
+        env,
+        installationId,
+        telegramUserId: installationOwner.telegramUserId,
+        fullName,
+        pullRequestNumber: firstWorkflowRunPullRequestNumber(workflowRun),
+        telegramFetcher
+      });
+    }
+  }
+}
+
+/**
+ * Tells the maintainer how to grant workflow-approval access, once per installation per
+ * day. Accepting the permission is an installation-level action, so repeating it for every
+ * repository or every stalled PR would be noise about a single fix.
+ */
+async function notifyWorkflowApprovalSetup({
+  env,
+  installationId,
+  telegramUserId,
+  fullName,
+  pullRequestNumber,
+  telegramFetcher
+}: {
+  env: GitHubWebhookEnv;
+  installationId: number;
+  telegramUserId: number;
+  fullName: string;
+  pullRequestNumber: number | null;
+  telegramFetcher?: typeof fetch;
+}): Promise<void> {
+  if (env.TELEGRAM_BOT_TOKEN === undefined) {
+    return;
+  }
+
+  const noticeKey = "github:workflow-approval-setup:" + installationId;
+
+  if (env.KV !== undefined) {
+    if ((await env.KV.get(noticeKey)) !== null) {
+      return;
+    }
+    await env.KV.put(noticeKey, "sent", { expirationTtl: 24 * 60 * 60 });
+  }
+
+  const target = fullName + (pullRequestNumber === null ? "" : " #" + pullRequestNumber);
+  const appSlug = env.GITHUB_APP_SLUG ?? "mergekeeper";
+
+  await sendTelegramMessage({
+    token: env.TELEGRAM_BOT_TOKEN,
+    chatId: telegramUserId,
+    text: [
+      "⏸️ Workflow waiting for approval — " + target,
+      "",
+      "GitHub is holding this contributor's workflow run until someone approves it, and I am not allowed to approve it yet. CI cannot start, so I cannot review or merge.",
+      "",
+      "To let me approve these automatically:",
+      "1. Open https://github.com/settings/apps/" + appSlug + "/permissions",
+      "2. Under Repository permissions, set Actions to Read and write",
+      "3. Save, then open https://github.com/settings/installations and accept the updated permission for this account",
+      "",
+      "Until then, approve it yourself: open the repository's Actions tab and press Approve and run on the waiting workflow.",
+      "",
+      "Note: approving lets a first-time contributor's code run in CI before you have read it."
+    ].join("\n"),
+    fetcher: telegramFetcher
+  }).catch(() => undefined);
+}
+
+/** workflow_run carries its PRs, but the list is empty for runs from a fork. */
+function firstWorkflowRunPullRequestNumber(workflowRun: Record<string, unknown>): number | null {
+  if (!Array.isArray(workflowRun.pull_requests)) {
+    return null;
+  }
+
+  for (const entry of workflowRun.pull_requests) {
+    const number = numberValue(isRecord(entry) ? entry.number : null);
+    if (number !== null) {
+      return number;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Runs a review when someone asks for one with "@mergekeeper review" on a PR.
+ *
+ * Webhooks are the normal path, but a delivery can be dropped or arrive while the worker
+ * is down, and until now nobody outside Telegram could ask for the review again - the
+ * contributor just waited. This gives them the same recovery the maintainer already had.
+ */
+async function handleIssueCommentEvent(
+  payload: Record<string, unknown>,
+  env: GitHubWebhookEnv,
+  delivery: string,
+  githubFetcher?: typeof fetch,
+  aiFetcher?: typeof fetch,
+  telegramFetcher?: typeof fetch
+): Promise<void> {
+  if (
+    env.DB === undefined ||
+    env.GITHUB_APP_ID === undefined ||
+    env.GITHUB_APP_PRIVATE_KEY === undefined
+  ) {
+    return;
+  }
+
+  const issue = isRecord(payload.issue) ? payload.issue : null;
+  const comment = isRecord(payload.comment) ? payload.comment : null;
+  const repository = isRecord(payload.repository) ? payload.repository : null;
+  const installation = isRecord(payload.installation) ? payload.installation : null;
+
+  // issue_comment fires for plain issues too; only a PR carries this marker.
+  if (issue === null || !isRecord(issue.pull_request)) {
+    return;
+  }
+
+  const body = stringValue(comment?.body);
+  const commentAuthor = stringValue(isRecord(comment?.user) ? comment.user.login : null);
+  const pullRequestNumber = numberValue(issue.number);
+  const repositoryId = numberValue(repository?.id);
+  const installationId = numberValue(installation?.id);
+  const owner = stringValue(isRecord(repository?.owner) ? repository.owner.login : null);
+  const name = stringValue(repository?.name);
+  const fullName = stringValue(repository?.full_name);
+
+  if (
+    body === null || commentAuthor === null || pullRequestNumber === null ||
+    repositoryId === null || installationId === null || owner === null ||
+    name === null || fullName === null
+  ) {
+    return;
+  }
+
+  if (!parseReviewTriggerComment(body, env.GITHUB_APP_SLUG ?? "mergekeeper")) {
+    return;
+  }
+
+  const installationOwner = await findActiveInstallationOwner(env.DB, installationId);
+
+  if (installationOwner === null) {
+    return;
+  }
+
+  const repositoryRow = await findRepositoryByGitHubId(
+    env.DB,
+    installationOwner.maintainerId,
+    repositoryId
+  );
+
+  if (repositoryRow === null || repositoryRow.active !== 1) {
+    return;
+  }
+
+  const deliveryKey = "github:delivery:comment-trigger:" + delivery;
+  if (env.KV !== undefined && (await env.KV.get(deliveryKey)) !== null) {
+    return;
+  }
+
+  if (env.KV !== undefined) {
+    await env.KV.put(deliveryKey, "processing", { expirationTtl: 7 * 24 * 60 * 60 });
+  }
+
+  try {
+    const installationToken = await createGitHubInstallationToken({
+      appId: env.GITHUB_APP_ID,
+      installationId,
+      privateKey: env.GITHUB_APP_PRIVATE_KEY,
+      fetcher: githubFetcher
+    });
+    const pullRequest = await getGitHubPullRequestReviewContext({
+      owner,
+      repository: name,
+      pullRequestNumber,
+      token: installationToken.token,
+      fetcher: githubFetcher
+    });
+
+    const authorized = await isAuthorizedReviewTrigger({
+      owner,
+      repository: name,
+      commentAuthorLogin: commentAuthor,
+      pullRequestAuthorLogin: pullRequest.userLogin,
+      token: installationToken.token,
+      fetcher: githubFetcher
+    });
+
+    if (!authorized) {
+      console.log(JSON.stringify({ log: "github_review_trigger_denied", repository: fullName, pullRequestNumber, commentAuthor }));
+      await upsertGitHubIssueComment({
+        owner,
+        repository: name,
+        issueNumber: pullRequestNumber,
+        token: installationToken.token,
+        marker: "<!-- mergekeeper:trigger-denied -->",
+        legacyPrefixes: [],
+        body:
+          "<!-- mergekeeper:trigger-denied -->\n**MergeKeeper**\n\n" +
+          "Only the author of this pull request or someone with write access to the repository can ask me for a review.",
+        fetcher: githubFetcher
+      }).catch((error: unknown) => {
+        logReviewActionFailure(fullName, pullRequestNumber, "trigger_denied_comment", error);
+      });
+      await completeDelivery(env.KV, deliveryKey);
+      return;
+    }
+
+    console.log(JSON.stringify({ log: "github_review_trigger_accepted", repository: fullName, pullRequestNumber, commentAuthor }));
+    await reviewPullRequestOnDemand({
+      env,
+      repository: {
+        owner,
+        name,
+        fullName,
+        repositoryId,
+        installationId
+      },
+      pullRequestNumber,
+      delivery: "comment-trigger:" + delivery,
+      githubFetcher,
+      aiFetcher,
+      telegramFetcher
+    });
+    await completeDelivery(env.KV, deliveryKey);
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        log: "github_review_trigger_failed",
+        delivery,
+        repository: fullName,
+        pullRequestNumber,
+        message: error instanceof Error ? error.message : "unknown_error"
+      })
+    );
+  }
 }
 
 async function handleCiEvent(
@@ -776,11 +1183,14 @@ async function handlePullRequestEvent(
       );
 
       if (shouldNotify) {
-        await sendTelegramMessage({
+        await sendPullRequestNotification({
+          database: env.DB,
           token: env.TELEGRAM_BOT_TOKEN,
-          chatId: installationOwner.telegramUserId,
+          maintainerTelegramUserId: installationOwner.telegramUserId,
+          repoId: repositoryRow.id,
+          pullRequestNumber,
           text: escalation,
-          fetcher: telegramFetcher
+          telegramFetcher
         });
       }
       await completeDelivery(env.KV, deliveryKey);
@@ -957,13 +1367,13 @@ async function handlePullRequestEvent(
       throw new Error("AI provider credential decryption is unavailable");
     }
 
-    const provider = await loadAiProviderConfig(
+    const providers = await listAiProviders(
       env.DB,
       installationOwner.maintainerId,
       env.AI_CONFIG_ENCRYPTION_KEY
     );
 
-    if (provider === null) {
+    if (providers.length === 0) {
       await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
         pullRequestId,
         prNumber: pullRequestNumber,
@@ -977,16 +1387,19 @@ async function handlePullRequestEvent(
         assignmentStatus,
         lastDeliveryId: delivery
       });
-      await sendTelegramMessage({
+      await sendPullRequestNotification({
+        database: env.DB,
         token: env.TELEGRAM_BOT_TOKEN,
-        chatId: installationOwner.telegramUserId,
+        maintainerTelegramUserId: installationOwner.telegramUserId,
+        repoId: repositoryRow.id,
+        pullRequestNumber,
         text:
           "\u26a0\ufe0f Review paused \u2014 " +
           fullName +
           " #" +
           pullRequestNumber +
           "\nAI provider is not configured. Use /ai to connect one.",
-        fetcher: telegramFetcher
+        telegramFetcher
       });
       await completeDelivery(env.KV, deliveryKey);
       return;
@@ -1019,9 +1432,12 @@ async function handlePullRequestEvent(
           lastReviewedHeadSha: headSha,
           lastDeliveryId: delivery
         });
-        await sendTelegramMessage({
+        await sendPullRequestNotification({
+          database: env.DB,
           token: env.TELEGRAM_BOT_TOKEN,
-          chatId: installationOwner.telegramUserId,
+          maintainerTelegramUserId: installationOwner.telegramUserId,
+          repoId: repositoryRow.id,
+          pullRequestNumber,
           text:
             "\u26a0\ufe0f Needs review \u2014 " +
             fullName +
@@ -1029,7 +1445,7 @@ async function handlePullRequestEvent(
             pullRequestNumber +
             "\n" +
             summary,
-          fetcher: telegramFetcher
+          telegramFetcher
         });
         await completeDelivery(env.KV, deliveryKey);
         return;
@@ -1048,8 +1464,8 @@ async function handlePullRequestEvent(
         repositoryRow.id,
         issue.number
       );
-      const review = await reviewPullRequest({
-        provider,
+      const { review } = await reviewPullRequestWithFallback({
+        providers,
         input: {
           repository: fullName,
           reviewStrictness: repositoryRow.review_strictness ?? "standard",
@@ -1112,6 +1528,8 @@ async function handlePullRequestEvent(
         });
         if (decision !== "merged") {
           await sendTelegramReviewOutcome({
+            database: env.DB,
+            repositoryId: repositoryRow.id,
             token: env.TELEGRAM_BOT_TOKEN,
             chatId: installationOwner.telegramUserId,
             repository: fullName,
@@ -1125,6 +1543,8 @@ async function handlePullRequestEvent(
         }
       } else if (reviewedEvent.status === "needs_changes") {
         await sendTelegramReviewOutcome({
+          database: env.DB,
+          repositoryId: repositoryRow.id,
           token: env.TELEGRAM_BOT_TOKEN,
           chatId: installationOwner.telegramUserId,
           repository: fullName,
@@ -1168,16 +1588,19 @@ async function handlePullRequestEvent(
         assignmentStatus,
         lastDeliveryId: delivery
       });
-      await sendTelegramMessage({
+      await sendPullRequestNotification({
+        database: env.DB,
         token: env.TELEGRAM_BOT_TOKEN,
-        chatId: installationOwner.telegramUserId,
+        maintainerTelegramUserId: installationOwner.telegramUserId,
+        repoId: repositoryRow.id,
+        pullRequestNumber,
         text:
           "\u26a0\ufe0f Review unavailable \u2014 " +
           fullName +
           " #" +
           pullRequestNumber +
           "\n" + (providerError === null ? "Automated review failed." : providerError.message) + " No approval or merge action was taken.",
-        fetcher: telegramFetcher
+        telegramFetcher
       });
       try {
       await upsertGitHubIssueComment({
@@ -1327,15 +1750,18 @@ async function applyReviewResult({
           ),
         fetcher: githubFetcher
       });
-      await sendTelegramMessage({
+      await sendPullRequestNotification({
+        database,
         token: telegramToken,
-        chatId: telegramUserId,
+        maintainerTelegramUserId: telegramUserId,
+        repoId: repositoryId,
+        pullRequestNumber,
         text: formatTelegramOutOfScope({
           repository,
           pullRequestNumber,
           issueNumber
         }),
-        fetcher: telegramFetcher
+        telegramFetcher
       });
     } catch (error) {
       logReviewActionFailure(repository, pullRequestNumber, "out_of_scope_notification", error);
@@ -1430,6 +1856,8 @@ function formatCleanReviewComment({ issueNumber, reviewSummary, headSha }: { iss
 }
 
 async function sendTelegramReviewOutcome({
+  database,
+  repositoryId,
   token,
   chatId,
   repository,
@@ -1440,6 +1868,8 @@ async function sendTelegramReviewOutcome({
   action,
   fetcher
 }: {
+  database: D1Database;
+  repositoryId: number;
   token: string;
   chatId: number;
   repository: string;
@@ -1450,9 +1880,12 @@ async function sendTelegramReviewOutcome({
   action: string;
   fetcher?: typeof fetch;
 }): Promise<void> {
-  await sendTelegramMessage({
+  await sendPullRequestNotification({
+    database,
     token,
-    chatId,
+    maintainerTelegramUserId: chatId,
+    repoId: repositoryId,
+    pullRequestNumber,
     text: formatTelegramReviewOutcome({
       repository,
       pullRequestNumber,
@@ -1462,7 +1895,7 @@ async function sendTelegramReviewOutcome({
       ciStatus: ciStatus === "failing" || ciStatus === "pending" || ciStatus === "missing" || ciStatus === "passing" ? ciStatus : "not_checked",
       action
     }),
-    fetcher
+    telegramFetcher: fetcher
   });
 }
 
@@ -1483,24 +1916,59 @@ function formatReviewDecisionAction(decision: MergeDecisionOutcome): string {
   }
 }
 
+/**
+ * Renders findings the way a contributor can act on them: where the problem is, what is
+ * wrong, what to change, and a prompt they can hand straight to their own coding agent.
+ * Blocking findings come first so merge-critical work is not buried under nitpicks.
+ */
 function formatNeedsChangesReview(review: PullRequestReviewResult, headSha: string): string {
   const lines = ["**Needs changes**", "", review.summary];
 
-  if (review.findings.length > 0) {
-    lines.push("");
+  const blocking = review.findings.filter((finding) => finding.severity !== "suggestion");
+  const suggestions = review.findings.filter((finding) => finding.severity === "suggestion");
 
-    for (const finding of review.findings) {
-      const location =
-        finding.path === null
-          ? "Review finding"
-          : "`" + finding.path + (finding.line === null ? "" : ":" + finding.line) + "`";
-      lines.push("- " + location + ": " + finding.message);
-    }
+  if (blocking.length > 0) {
+    lines.push("", "---", "", "## Blocking");
+    for (const finding of blocking) lines.push(...formatReviewFinding(finding));
   }
 
-  lines.push("", "Reviewed commit: `" + headSha + "`.");
+  if (suggestions.length > 0) {
+    lines.push("", "---", "", "## Suggestions");
+    for (const finding of suggestions) lines.push(...formatReviewFinding(finding));
+  }
+
+  lines.push("", "---", "", "Reviewed commit: `" + headSha + "`.");
 
   return lines.join("\n");
+}
+
+function formatReviewFinding(finding: PullRequestReviewResult["findings"][number]): string[] {
+  const location =
+    finding.path === null
+      ? "General"
+      : "`" + finding.path + (finding.line === null ? "" : ":" + finding.line) + "`";
+  const lines = ["", "### " + location, "", "**Problem:** " + finding.message];
+
+  if (finding.suggestedFix !== null) {
+    lines.push("", "**Suggested fix:** " + finding.suggestedFix);
+  }
+
+  if (finding.agentPrompt !== null) {
+    lines.push(
+      "",
+      "<details>",
+      "<summary>Prompt for an AI coding agent</summary>",
+      "",
+      "```",
+      // A prompt containing its own fence would otherwise break out of this block.
+      finding.agentPrompt.replace(/```/g, "'''"),
+      "```",
+      "",
+      "</details>"
+    );
+  }
+
+  return lines;
 }
 
 function logReviewActionFailure(

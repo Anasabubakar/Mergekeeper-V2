@@ -364,11 +364,11 @@ test("claims a valid invite and authorizes the Telegram user", async () => {
               maintainer_id: 7,
               telegram_user_id: 812345678,
               allowlisted_email: null,
-              ai_base_url: null,
-              ai_model: null,
-              ai_api_key_ciphertext: null,
-              ai_api_key_nonce: null,
-              ai_api_key_version: null,
+              base_url: null,
+              model: null,
+              api_key_ciphertext: null,
+              api_key_nonce: null,
+              api_key_version: null,
               agent_enabled: 1,
               maintainer_created_at: "2026-08-16 12:00:00",
               maintainer_updated_at: "2026-08-16 12:00:00",
@@ -811,6 +811,7 @@ test("shows provider templates when AI provider configuration is missing", async
     [{ text: "Groq", callback_data: "mk:ai:template:groq" }],
     [{ text: "Google Gemini", callback_data: "mk:ai:template:google-gemini" }],
     [{ text: "HCNSEC DeepSeek", callback_data: "mk:ai:template:hcnsec-deepseek" }],
+    [{ text: "Anthropic Claude", callback_data: "mk:ai:template:anthropic" }],
     [{ text: "Custom provider", callback_data: "mk:ai:custom" }]
   ]);
 });
@@ -1024,7 +1025,7 @@ test("cancels clickable AI setup and returns to the provider menu", async () => 
 test("clears AI credentials from the clickable provider menu", async () => {
   const configuredMaintainer = {
     ...rootMaintainer,
-    ai_api_key_ciphertext: "ciphertext"
+    api_key_ciphertext: "ciphertext"
   };
   const messages = [];
   const database = createDatabase({ firstResults: [configuredMaintainer] });
@@ -1039,8 +1040,9 @@ test("clears AI credentials from the clickable provider menu", async () => {
     handled: "ai_config_cleared"
   });
   assert.match(messages[1].text, /AI provider - not configured/);
+  // Clearing disconnects AI review entirely, fallback providers included.
   assert.equal(
-    database.statements.some((statement) => statement.sql.includes("ai_api_key_ciphertext = NULL")),
+    database.statements.some((statement) => statement.sql.includes("DELETE FROM ai_providers")),
     true
   );
 });
@@ -1067,6 +1069,7 @@ test("starts the HCNSEC template setup session", async () => {
     "https://api.hcnsec.cn/v1",
     "openai_chat",
     "hcnsec-deepseek",
+    "replace_primary",
     "2026-08-16T12:10:00.000Z"
   ]);
   assert.match(messages[0].text, /Example model: DeepSeek-V4-Pro/);
@@ -1094,6 +1097,7 @@ test("lets a Groq maintainer choose the model before entering the API key", asyn
     "https://api.groq.com/openai/v1",
     "openai_chat",
     "groq",
+    "replace_primary",
     "2026-08-16T12:10:00.000Z"
   ]);
   assert.match(messages[1].text, /Example model: llama-3.3-70b-versatile/);
@@ -1301,11 +1305,11 @@ function maintainer(id, telegramUserId, agentEnabled = 1) {
     id,
     telegram_user_id: telegramUserId,
     allowlisted_email: null,
-    ai_base_url: null,
-    ai_model: null,
-    ai_api_key_ciphertext: null,
-    ai_api_key_nonce: null,
-    ai_api_key_version: null,
+    base_url: null,
+    model: null,
+    api_key_ciphertext: null,
+    api_key_nonce: null,
+    api_key_version: null,
     agent_enabled: agentEnabled,
     created_at: "2026-08-16 12:00:00",
     updated_at: "2026-08-16 12:00:00"

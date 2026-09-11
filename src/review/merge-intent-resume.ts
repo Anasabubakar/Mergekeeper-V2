@@ -79,7 +79,10 @@ export async function resumeMergeIntent({
       text:
         "⚠️ Gave up on " + repository.full_name + " #" + intent.pr_number +
         "\nTried " + MAX_MERGE_ATTEMPTS + " times without landing it. Check the PR, then ask me again.",
-      fetcher: telegramFetcher
+      fetcher: telegramFetcher,
+      database,
+      repoId: repository.id,
+      pullRequestNumber: intent.pr_number
     });
     return "settled";
   }
@@ -115,7 +118,10 @@ export async function resumeMergeIntent({
       token: telegramToken,
       chatId,
       text: "✅ " + result.message + "\nResumed automatically after CI passed.",
-      fetcher: telegramFetcher
+      fetcher: telegramFetcher,
+      database,
+      repoId: repository.id,
+      pullRequestNumber: intent.pr_number
     });
     await maybeSendQueueSummary({
       database,
@@ -140,7 +146,10 @@ export async function resumeMergeIntent({
       token: telegramToken,
       chatId,
       text: "⚠️ Dropped " + repository.full_name + " #" + intent.pr_number + " from the merge queue.\n" + result.message,
-      fetcher: telegramFetcher
+      fetcher: telegramFetcher,
+      database,
+      repoId: repository.id,
+      pullRequestNumber: intent.pr_number
     });
     await maybeSendQueueSummary({
       database,

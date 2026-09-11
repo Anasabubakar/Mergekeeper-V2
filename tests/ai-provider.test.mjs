@@ -71,42 +71,45 @@ test("stores only encrypted provider credentials for the requested maintainer", 
     model: "gpt-5.6-sol"
   });
   const bindings = database.statements[0].bindings;
-  assert.deepEqual(bindings.slice(0, 2), ["https://api.hcnsec.cn/v1", "gpt-5.6-sol"]);
+  assert.equal(bindings[0], 7);
+  assert.deepEqual(bindings.slice(1, 3), ["https://api.hcnsec.cn/v1", "gpt-5.6-sol"]);
   assert.equal(bindings.includes(providerApiKey), false);
-  assert.equal(bindings[2], "openai_chat");
-  assert.equal(bindings[3], null);
-  assert.match(bindings[4], /^[A-Za-z0-9_-]+$/);
-  assert.match(bindings[5], /^[A-Za-z0-9_-]{16}$/);
-  assert.equal(bindings[6], 1);
-  assert.equal(bindings[7], 7);
+  assert.equal(bindings[3], "openai_chat");
+  assert.equal(bindings[4], null);
+  assert.match(bindings[5], /^[A-Za-z0-9_-]+$/);
+  assert.match(bindings[6], /^[A-Za-z0-9_-]{16}$/);
+  assert.equal(bindings[7], 1);
 });
 
 test("loads, reports, and clears a complete tenant-scoped provider configuration", async () => {
   const encrypted = await encryptProviderApiKey(providerApiKey, { maintainerId: 7, encryptionKey });
   const storedRow = {
-    ai_base_url: "https://api.hcnsec.cn/v1",
-    ai_model: "gpt-5.6-sol",
-    ai_api_key_ciphertext: encrypted.ciphertext,
-    ai_api_key_nonce: encrypted.nonce,
-    ai_api_key_version: encrypted.version
+    id: 1,
+    priority: 1,
+    label: null,
+    base_url: "https://api.hcnsec.cn/v1",
+    model: "gpt-5.6-sol",
+    api_key_ciphertext: encrypted.ciphertext,
+    api_key_nonce: encrypted.nonce,
+    api_key_version: encrypted.version,
+    response_format: "openai_chat",
+    provider_template: null,
+    enabled: 1
   };
   const database = createDatabase({
     firstResults: [storedRow, storedRow],
     runResults: [result({ changes: 1 })]
   });
 
+  // A plain OpenAI-compatible provider with no template omits both optional fields.
   assert.deepEqual(await getAiProviderStatus(database, 7), {
     baseUrl: "https://api.hcnsec.cn/v1",
-    model: "gpt-5.6-sol",
-    responseFormat: "openai_chat",
-    templateId: null
+    model: "gpt-5.6-sol"
   });
   assert.deepEqual(await loadAiProviderConfig(database, 7, encryptionKey), {
     baseUrl: "https://api.hcnsec.cn/v1",
     model: "gpt-5.6-sol",
-    apiKey: providerApiKey,
-    responseFormat: "openai_chat",
-    templateId: null
+    apiKey: providerApiKey
   });
   assert.equal(await clearAiProviderConfig(database, 7), true);
   assert.deepEqual(database.statements[2].bindings, [7]);
@@ -134,6 +137,7 @@ test("creates, reads, and clears a ten-minute provider setup session", async () 
         stage: "api_key",
         base_url: "https://api.hcnsec.cn/v1",
         model: "gpt-5.6-sol",
+        intent: "replace_primary",
         expires_at: "2026-08-16T12:10:00.000Z"
       }
     ],
@@ -151,6 +155,7 @@ test("creates, reads, and clears a ten-minute provider setup session", async () 
       stage: "api_key",
       baseUrl: "https://api.hcnsec.cn/v1",
       model: "gpt-5.6-sol",
+      intent: "replace_primary",
       expiresAt: "2026-08-16T12:10:00.000Z"
     }
   );
@@ -160,6 +165,7 @@ test("creates, reads, and clears a ten-minute provider setup session", async () 
     "gpt-5.6-sol",
     "openai_chat",
     null,
+    "replace_primary",
     "2026-08-16T12:10:00.000Z"
   ]);
   assert.deepEqual(await findActiveAiProviderSetup(database, 7, now), {
@@ -168,6 +174,7 @@ test("creates, reads, and clears a ten-minute provider setup session", async () 
     model: "gpt-5.6-sol",
     responseFormat: "openai_chat",
     templateId: null,
+    intent: "replace_primary",
     expiresAt: "2026-08-16T12:10:00.000Z"
   });
   assert.deepEqual(database.statements[1].bindings, [7, "2026-08-16T12:00:00.000Z"]);
@@ -189,9 +196,10 @@ test("advances a tenant-scoped custom provider setup through URL and model stage
     stage: "base_url",
     baseUrl: null,
     model: null,
+    intent: "replace_primary",
     expiresAt: "2026-08-16T12:10:00.000Z"
   });
-  assert.deepEqual(database.statements[0].bindings, [7, "2026-08-16T12:10:00.000Z"]);
+  assert.deepEqual(database.statements[0].bindings, [7, "replace_primary", "2026-08-16T12:10:00.000Z"]);
 
   assert.equal(
     await setAiProviderSetupBaseUrl(database, 7, "https://api.example.com/v1/", now),

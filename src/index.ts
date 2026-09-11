@@ -3,6 +3,7 @@ import { handleGitHubSetup } from "./github/setup.ts";
 import { handleTelegramWebhook } from "./telegram/webhook.ts";
 import { getRepositoryAgentStubByName } from "./agents/repository-agent-client.ts";
 import { reconcilePendingWork } from "./review/reconcile.ts";
+import { pollForMissedPullRequestUpdates } from "./review/github-poll.ts";
 
 export { RepositoryAgent } from "./agents/repository-agent.ts";
 export type { RepositoryAgentConfig } from "./agents/repository-agent-config.ts";
@@ -14,9 +15,34 @@ const JSON_HEADERS = {
   "cache-control": "no-store"
 } as const;
 
+/** Must match the slower entry in wrangler.jsonc's triggers.crons. */
+const POLL_CRON = "*/15 * * * *";
+
 
 export default {
-  async scheduled(_controller, env, ctx): Promise<void> {
+  async scheduled(controller, env, ctx): Promise<void> {
+    // The heavier GitHub-side poll runs on its own slower tier; the frequent sweep stays
+    // D1-only so an idle account still costs no GitHub calls.
+    if (controller.cron === POLL_CRON) {
+      ctx.waitUntil(
+        pollForMissedPullRequestUpdates(env)
+          .then((summary) => {
+            if (summary.missedPullRequests > 0) {
+              console.log(JSON.stringify({ log: "github_poll_completed", ...summary }));
+            }
+          })
+          .catch((error: unknown) => {
+            console.error(
+              JSON.stringify({
+                log: "github_poll_failed",
+                message: error instanceof Error ? error.message : "unknown_error"
+              })
+            );
+          })
+      );
+      return;
+    }
+
     ctx.waitUntil(
       reconcilePendingWork(env)
         .then((summary) => {

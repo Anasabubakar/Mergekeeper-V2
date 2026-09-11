@@ -136,6 +136,59 @@ function malformedResponse(response: Response): GitHubRepositoryApiError {
   );
 }
 
+export type GitHubCollaboratorPermission = "admin" | "maintain" | "write" | "triage" | "read" | "none";
+
+/**
+ * Permission level a user holds on a repository. A 404 means GitHub will not confirm any
+ * association - an outside contributor on a public repo - which is "none", not an error.
+ */
+export async function getGitHubCollaboratorPermission({
+  owner,
+  repository,
+  username,
+  token,
+  fetcher = fetch
+}: {
+  owner: string;
+  repository: string;
+  username: string;
+  token: string;
+  fetcher?: typeof fetch;
+}): Promise<GitHubCollaboratorPermission> {
+  const url = `${GITHUB_API_URL}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/collaborators/${encodeURIComponent(username)}/permission`;
+  const response = await fetcher(url, {
+    method: "GET",
+    headers: {
+      accept: "application/vnd.github+json",
+      authorization: `Bearer ${token}`,
+      "user-agent": GITHUB_USER_AGENT,
+      "x-github-api-version": GITHUB_API_VERSION
+    }
+  });
+
+  if (response.status === 404 || response.status === 403) {
+    return "none";
+  }
+
+  const payload = await readJsonResponse(response);
+
+  if (!response.ok) {
+    const detail = typeof payload?.message === "string" ? `: ${payload.message}` : "";
+    throw new GitHubRepositoryApiError(
+      `GitHub collaborator permission request failed with ${response.status}${detail}`,
+      response.status,
+      response.headers.get("x-github-request-id")
+    );
+  }
+
+  const permission = payload?.permission;
+
+  return permission === "admin" || permission === "maintain" || permission === "write" ||
+    permission === "triage" || permission === "read"
+    ? permission
+    : "none";
+}
+
 async function readJsonResponse(response: Response): Promise<Record<string, unknown> | null> {
   const body = await readBoundedBody(response, MAX_GITHUB_RESPONSE_BYTES);
 

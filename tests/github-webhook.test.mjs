@@ -8,6 +8,26 @@ import { handleGitHubWebhook } from "../src/github/webhook.ts";
 
 const secret = "test-webhook-secret-with-enough-entropy";
 const encryptionKey = Buffer.from("a".repeat(32)).toString("base64url");
+const sharedProviderKey = await encryptProviderApiKey("sk-test-provider-key", {
+  maintainerId: 7,
+  encryptionKey
+});
+
+function aiProviderRow() {
+  return {
+    id: 1,
+    priority: 1,
+    label: null,
+    base_url: "https://api.example.test/v1",
+    model: "gpt-5.6-sol",
+    api_key_ciphertext: sharedProviderKey.ciphertext,
+    api_key_nonce: sharedProviderKey.nonce,
+    api_key_version: sharedProviderKey.version,
+    response_format: "openai_chat",
+    provider_template: null,
+    enabled: 1
+  };
+}
 const { privateKey } = generateKeyPairSync("rsa", {
   modulusLength: 2048,
   privateKeyEncoding: { format: "pem", type: "pkcs1" },
@@ -181,13 +201,6 @@ test("reviews a PR against the combined scope when multiple issues are linked", 
     null,
     { id: 23 },
     null,
-    {
-      ai_base_url: "https://api.example.test/v1",
-      ai_model: "gpt-5.6-sol",
-      ai_api_key_ciphertext: encryptedProviderKey.ciphertext,
-      ai_api_key_nonce: encryptedProviderKey.nonce,
-      ai_api_key_version: encryptedProviderKey.version
-    },
     null,
     reviewedPullRequestEvent()
   ]);
@@ -517,13 +530,6 @@ test("validates one linked issue, persists assignment state, and sends the new-P
     null,
     { id: 23 },
     null,
-    {
-      ai_base_url: "https://api.example.test/v1",
-      ai_model: "gpt-5.6-sol",
-      ai_api_key_ciphertext: encryptedProviderKey.ciphertext,
-      ai_api_key_nonce: encryptedProviderKey.nonce,
-      ai_api_key_version: encryptedProviderKey.version
-    },
     null,
     reviewedPullRequestEvent()
   ]);
@@ -1404,13 +1410,6 @@ function reviewDatabaseResults(encryptedProviderKey) {
     null,
     { id: 23 },
     null,
-    {
-      ai_base_url: "https://api.example.test/v1",
-      ai_model: "gpt-5.6-sol",
-      ai_api_key_ciphertext: encryptedProviderKey.ciphertext,
-      ai_api_key_nonce: encryptedProviderKey.nonce,
-      ai_api_key_version: encryptedProviderKey.version
-    },
     null,
     { id: 23 }
   ];
@@ -1483,7 +1482,7 @@ function reviewedPullRequestEvent() {
   };
 }
 
-function createDatabase(firstResults, allResults = [], mergeIntents = []) {
+function createDatabase(firstResults, allResults = [], mergeIntents = [], aiProviders = [aiProviderRow()]) {
   const database = {
     statements: [],
     batches: [],
@@ -1519,6 +1518,23 @@ function createDatabase(firstResults, allResults = [], mergeIntents = []) {
           };
         },
         async all() {
+          // Provider lookups are answered by SQL shape rather than from the positional
+          // queue, so the fallback list does not shift every fixture in this file.
+          if (sql.includes("FROM ai_providers")) {
+            return {
+              success: true,
+              results: aiProviders,
+              meta: {
+                changes: 0,
+                duration: 0,
+                last_row_id: 0,
+                changed_db: false,
+                rows_read: aiProviders.length,
+                rows_written: 0,
+                size_after: 0
+              }
+            };
+          }
           return allResults.shift() ?? {
             success: true,
             results: [],
@@ -1577,15 +1593,7 @@ function createSynchronizeDatabase(encryptedProviderKey) {
       statement.first = async () => null;
     } else if (sql.includes("FROM pr_events")) {
       statement.first = async () => pullRequestEventReads++ === 0 ? oldEvent : newEvent;
-    } else if (sql.includes("FROM maintainers") && sql.includes("ai_base_url")) {
-      statement.first = async () => ({
-        ai_base_url: "https://api.example.test/v1",
-        ai_model: "gpt-5.6-sol",
-        ai_api_key_ciphertext: encryptedProviderKey.ciphertext,
-        ai_api_key_nonce: encryptedProviderKey.nonce,
-        ai_api_key_version: encryptedProviderKey.version
-      });
-    } else if (sql.includes("FROM issue_controls")) {
+        } else if (sql.includes("FROM issue_controls")) {
       statement.first = async () => null;
     }
     return statement;
@@ -1608,4 +1616,187 @@ function createKv(entries = []) {
       values.delete(key);
     }
   };
+}
+
+test("approves a workflow run GitHub is holding for a maintainer", async () => {
+  const database = createDatabase([
+    { maintainer_id: 7, telegram_user_id: 812345678, github_installation_id: 222333444 },
+    repositoryRow()
+  ]);
+  const githubRequests = [];
+  const telegramMessages = [];
+
+  const response = await handleGitHubWebhook(
+    createRequest(createWorkflowRunPayload(), { "x-github-event": "workflow_run" }),
+    {
+      DB: database,
+      GITHUB_APP_ID: "4355710",
+      GITHUB_APP_PRIVATE_KEY: privateKey,
+      GITHUB_WEBHOOK_SECRET: secret,
+      KV: createKv(),
+      TELEGRAM_BOT_TOKEN: "1234567890:telegram-test-token"
+    },
+    {
+      githubFetcher: async (input, init) => {
+        const request = new Request(input, init);
+        githubRequests.push(request);
+        if (request.url.endsWith("/access_tokens")) {
+          return Response.json(
+            { token: "ghs_example-installation-token", expires_at: "2026-08-16T13:00:00Z" },
+            { status: 201 }
+          );
+        }
+        return new Response(null, { status: 201 });
+      },
+      telegramFetcher: async (input, init) => {
+        telegramMessages.push(await new Request(input, init).json());
+        return Response.json({ ok: true, result: { message_id: 1 } });
+      }
+    }
+  );
+
+  assert.equal(response.status, 202);
+  assert.equal(
+    githubRequests.some((request) =>
+      request.url.endsWith("/repos/example-org/example-repo/actions/runs/556677/approve")
+    ),
+    true
+  );
+  assert.match(telegramMessages[0].text, /Approved a waiting workflow run/);
+});
+
+test("explains the missing permission when it cannot approve a held workflow run", async () => {
+  const database = createDatabase([
+    { maintainer_id: 7, telegram_user_id: 812345678, github_installation_id: 222333444 },
+    repositoryRow()
+  ]);
+  const telegramMessages = [];
+
+  const response = await handleGitHubWebhook(
+    createRequest(createWorkflowRunPayload(), { "x-github-event": "workflow_run" }),
+    {
+      DB: database,
+      GITHUB_APP_ID: "4355710",
+      GITHUB_APP_PRIVATE_KEY: privateKey,
+      GITHUB_APP_SLUG: "mergekeeper",
+      GITHUB_WEBHOOK_SECRET: secret,
+      KV: createKv(),
+      TELEGRAM_BOT_TOKEN: "1234567890:telegram-test-token"
+    },
+    {
+      githubFetcher: async (input, init) => {
+        const request = new Request(input, init);
+        if (request.url.endsWith("/access_tokens")) {
+          return Response.json(
+            { token: "ghs_example-installation-token", expires_at: "2026-08-16T13:00:00Z" },
+            { status: 201 }
+          );
+        }
+        return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
+      },
+      telegramFetcher: async (input, init) => {
+        telegramMessages.push(await new Request(input, init).json());
+        return Response.json({ ok: true, result: { message_id: 1 } });
+      }
+    }
+  );
+
+  assert.equal(response.status, 202);
+  // The maintainer is told what to grant, and how to unblock this PR meanwhile.
+  assert.match(telegramMessages[0].text, /Workflow waiting for approval/);
+  assert.match(telegramMessages[0].text, /example-org\/example-repo #73/);
+  assert.match(telegramMessages[0].text, /Actions to Read and write/);
+  assert.match(telegramMessages[0].text, /settings\/apps\/mergekeeper\/permissions/);
+  assert.match(telegramMessages[0].text, /Approve and run/);
+});
+
+test("repeats the workflow approval setup notice at most once per installation", async () => {
+  const kv = createKv();
+  const telegramMessages = [];
+  const send = async () =>
+    handleGitHubWebhook(
+      createRequest(createWorkflowRunPayload(), { "x-github-event": "workflow_run" }),
+      {
+        DB: createDatabase([
+          { maintainer_id: 7, telegram_user_id: 812345678, github_installation_id: 222333444 },
+          repositoryRow()
+        ]),
+        GITHUB_APP_ID: "4355710",
+        GITHUB_APP_PRIVATE_KEY: privateKey,
+        GITHUB_WEBHOOK_SECRET: secret,
+        KV: kv,
+        TELEGRAM_BOT_TOKEN: "1234567890:telegram-test-token"
+      },
+      {
+        githubFetcher: async (input, init) => {
+          const request = new Request(input, init);
+          if (request.url.endsWith("/access_tokens")) {
+            return Response.json(
+              { token: "ghs_example-installation-token", expires_at: "2026-08-16T13:00:00Z" },
+              { status: 201 }
+            );
+          }
+          return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
+        },
+        telegramFetcher: async (input, init) => {
+          telegramMessages.push(await new Request(input, init).json());
+          return Response.json({ ok: true, result: { message_id: 1 } });
+        }
+      }
+    );
+
+  await send();
+  kv.values.delete("github:delivery:workflow-approve:delivery-123");
+  await send();
+
+  // Accepting the grant is one installation-level action; repeating it per stalled run
+  // would be noise about a single fix.
+  assert.equal(telegramMessages.length, 1);
+});
+
+test("ignores workflow runs that are not waiting for approval", async () => {
+  const githubRequests = [];
+  const response = await handleGitHubWebhook(
+    createRequest(createWorkflowRunPayload({ status: "completed" }), { "x-github-event": "workflow_run" }),
+    {
+      DB: createDatabase([
+        { maintainer_id: 7, telegram_user_id: 812345678, github_installation_id: 222333444 },
+        repositoryRow()
+      ]),
+      GITHUB_APP_ID: "4355710",
+      GITHUB_APP_PRIVATE_KEY: privateKey,
+      GITHUB_WEBHOOK_SECRET: secret,
+      KV: createKv(),
+      TELEGRAM_BOT_TOKEN: "1234567890:telegram-test-token"
+    },
+    {
+      githubFetcher: async (input, init) => {
+        githubRequests.push(new Request(input, init));
+        return Response.json({ total_count: 0, check_runs: [] });
+      },
+      telegramFetcher: async () => Response.json({ ok: true, result: { message_id: 1 } })
+    }
+  );
+
+  assert.equal(response.status, 202);
+  assert.equal(githubRequests.some((request) => request.url.endsWith("/approve")), false);
+});
+
+function createWorkflowRunPayload({ status = "action_required" } = {}) {
+  return JSON.stringify({
+    action: "requested",
+    installation: { id: 222333444 },
+    repository: {
+      id: 987654,
+      name: "example-repo",
+      full_name: "example-org/example-repo",
+      owner: { login: "example-org" }
+    },
+    workflow_run: {
+      id: 556677,
+      status,
+      head_sha: "abc123",
+      pull_requests: [{ number: 73 }]
+    }
+  });
 }

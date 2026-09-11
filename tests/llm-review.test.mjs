@@ -156,10 +156,55 @@ test("accepts text-part content and returns actionable findings", async () => {
   });
 
   assert.equal(result.verdict, "needs_changes");
+  // A model that ignores the richer fields still yields a usable finding: the comment
+  // degrades to problem-only rather than the whole review failing.
   assert.deepEqual(result.findings[0], {
     path: "src/state.ts",
     line: 18,
-    message: "Handle and surface the D1 write failure."
+    message: "Handle and surface the D1 write failure.",
+    severity: "blocking",
+    suggestedFix: null,
+    agentPrompt: null
+  });
+});
+
+test("carries severity, suggested fix, and the agent prompt through to the finding", async () => {
+  const result = await reviewPullRequest({
+    provider,
+    input,
+    fetcher: async () =>
+      Response.json({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                scope: "in_scope",
+                verdict: "needs_changes",
+                summary: "The write failure is not handled.",
+                findings: [
+                  {
+                    path: "src/state.ts",
+                    line: 18,
+                    message: "A failed D1 write is swallowed, so the caller sees success.",
+                    severity: "suggestion",
+                    suggestedFix: "Check the result and throw when meta.changes is 0.",
+                    agentPrompt: "In src/state.ts around line 18, the D1 write result is ignored..."
+                  }
+                ]
+              })
+            }
+          }
+        ]
+      })
+  });
+
+  assert.deepEqual(result.findings[0], {
+    path: "src/state.ts",
+    line: 18,
+    message: "A failed D1 write is swallowed, so the caller sees success.",
+    severity: "suggestion",
+    suggestedFix: "Check the result and throw when meta.changes is 0.",
+    agentPrompt: "In src/state.ts around line 18, the D1 write result is ignored..."
   });
 });
 

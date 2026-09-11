@@ -1,4 +1,5 @@
 import {
+  addAiProvider,
   clearAiProviderConfig,
   clearAiProviderSetup,
   configureAiProvider,
@@ -7,6 +8,10 @@ import {
   createCustomAiProviderSetup,
   findActiveAiProviderSetup,
   getAiProviderStatus,
+  listAiProviderStatuses,
+  removeAiProvider,
+  reorderAiProviders,
+  setAiProviderEnabled,
   setAiProviderSetupBaseUrl,
   setAiProviderSetupModel,
   type AiProviderStatus
@@ -77,14 +82,17 @@ export async function handleAiProviderTelegramInput(
 
   let configured;
   try {
-    configured = await configureAiProvider(env.DB, input.maintainerId, {
+    const details = {
       baseUrl: setup.baseUrl,
       model: setup.model,
       apiKey: input.text,
       encryptionKey: env.AI_CONFIG_ENCRYPTION_KEY,
       responseFormat: setup.responseFormat,
       templateId: setup.templateId
-    });
+    };
+    configured = setup.intent === "add"
+      ? await addAiProvider(env.DB, input.maintainerId, details)
+      : await configureAiProvider(env.DB, input.maintainerId, details);
   } catch (error) {
     if (!(error instanceof TypeError)) {
       throw error;
@@ -107,12 +115,13 @@ export async function handleAiProviderTelegramInput(
   const credentialMessageDeleted = await tryDeleteCredentialMessage(input, env, fetcher);
   await clearAiProviderSetup(env.DB, input.maintainerId);
 
+  const heading = setup.intent === "add" ? "Fallback AI provider added." : "AI provider configured.";
   await sendTelegramMessage({
     token: env.TELEGRAM_BOT_TOKEN,
     chatId: input.chatId,
     text: credentialMessageDeleted
-      ? `AI provider configured.\nBase URL: ${configured.baseUrl}\nModel: ${configured.model}`
-      : `AI provider configured.\nBase URL: ${configured.baseUrl}\nModel: ${configured.model}\nTelegram could not delete the API key message. Delete it manually from this chat.`,
+      ? `${heading}\nBase URL: ${configured.baseUrl}\nModel: ${configured.model}`
+      : `${heading}\nBase URL: ${configured.baseUrl}\nModel: ${configured.model}\nTelegram could not delete the API key message. Delete it manually from this chat.`,
     fetcher
   });
 
@@ -240,6 +249,68 @@ async function handleAiCommand(
     const template = findAiProviderTemplate(action.slice("template:".length));
     if (template === null) throw new TypeError("Unsupported AI provider template");
     return startAiTemplateSetup(input, env, template, fetcher);
+  }
+
+  if (action === "list" || action === "providers") {
+    await sendTelegramMessage({
+      token: env.TELEGRAM_BOT_TOKEN,
+      chatId: input.chatId,
+      text: formatProviderList(await listAiProviderStatuses(env.DB, input.maintainerId)),
+      fetcher
+    });
+    return "ai_status";
+  }
+
+  if (action === "add") {
+    // Same wizard as first-time setup; the intent decides whether the finished
+    // provider replaces the primary or joins the end of the fallback chain.
+    await clearTelegramInputSession(env.DB, input.maintainerId);
+    await createCustomAiProviderSetup(env.DB, input.maintainerId, input.now, "add");
+    await sendTelegramMessage({
+      token: env.TELEGRAM_BOT_TOKEN,
+      chatId: input.chatId,
+      text:
+        "Adding a fallback AI provider.\nReviews try providers in order, so this one answers when the ones above it are rate-limited or down.\n\nSend the provider base URL (https://...), or /ai cancel.",
+      fetcher
+    });
+    return "ai_setup_started";
+  }
+
+  const providerAction = /^(remove|delete|enable|disable)\s+([1-9][0-9]*)$/i.exec(argument);
+
+  if (providerAction !== null) {
+    const providerId = Number.parseInt(providerAction[2], 10);
+    const verb = providerAction[1].toLowerCase();
+    const applied =
+      verb === "remove" || verb === "delete"
+        ? await removeAiProvider(env.DB, input.maintainerId, providerId)
+        : await setAiProviderEnabled(env.DB, input.maintainerId, providerId, verb === "enable");
+
+    await sendTelegramMessage({
+      token: env.TELEGRAM_BOT_TOKEN,
+      chatId: input.chatId,
+      text: applied
+        ? formatProviderList(await listAiProviderStatuses(env.DB, input.maintainerId))
+        : `No AI provider with ID ${providerId} is configured. Use /ai list to see them.`,
+      fetcher
+    });
+    return "ai_status";
+  }
+
+  const reorder = /^reorder\s+((?:[1-9][0-9]*)(?:[\s,]+[1-9][0-9]*)*)$/i.exec(argument);
+
+  if (reorder !== null) {
+    const ids = reorder[1].split(/[\s,]+/).map((value) => Number.parseInt(value, 10));
+    const applied = await reorderAiProviders(env.DB, input.maintainerId, ids);
+    await sendTelegramMessage({
+      token: env.TELEGRAM_BOT_TOKEN,
+      chatId: input.chatId,
+      text: applied
+        ? formatProviderList(await listAiProviderStatuses(env.DB, input.maintainerId))
+        : "Reorder needs every configured provider ID exactly once. Use /ai list to see them.",
+      fetcher
+    });
+    return "ai_status";
   }
 
   if (action === "cancel") {
@@ -507,6 +578,26 @@ function awaitingModelView(baseUrl: string, exampleModel: string, providerName =
     ].join("\n"),
     replyMarkup: cancelSetupMarkup()
   };
+}
+
+function formatProviderList(
+  providers: Array<{ id: number; priority: number; label: string | null; enabled: boolean; baseUrl: string; model: string }>
+): string {
+  if (providers.length === 0) {
+    return "No AI provider is configured. Use /ai to connect one.";
+  }
+
+  return [
+    "AI providers, in fallback order:",
+    ...providers.map((provider) =>
+      `${provider.priority}. ${provider.label ?? provider.model} (ID ${provider.id})` +
+      `${provider.enabled ? "" : " — disabled"}\n   ${provider.baseUrl}`
+    ),
+    "",
+    "/ai add — add a fallback",
+    "/ai remove <id> · /ai disable <id> · /ai enable <id>",
+    "/ai reorder <id> <id> ... — set the order reviews try them in"
+  ].join("\n");
 }
 
 function cancelSetupMarkup(): TelegramReplyMarkup {

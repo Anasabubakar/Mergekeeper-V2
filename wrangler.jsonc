@@ -63,9 +63,11 @@
       "id": "4e32087b149c413a90aa91351eddd0e7"
     }
   ],
-  // Safety net only. Webhooks remain the primary path; this re-checks work already known
-  // to be outstanding so a missed or out-of-order delivery cannot strand a queued merge.
+  // Safety nets only; webhooks remain the primary path. The 5-minute sweep re-checks work
+  // already known to be outstanding so a missed delivery cannot strand a queued merge. The
+  // 15-minute poll asks GitHub what is actually open, catching PRs whose webhook never
+  // arrived at all - which the D1-only sweep cannot see.
   "triggers": {
-    "crons": ["*/5 * * * *"]
+    "crons": ["*/5 * * * *", "*/15 * * * *"]
   }
 }

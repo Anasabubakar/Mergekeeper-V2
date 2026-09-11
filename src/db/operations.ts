@@ -1643,6 +1643,42 @@ export async function listRepositoriesWithPendingMergeIntents(
   return result.results;
 }
 
+/**
+ * Active repositories, least recently polled first, so the supplemental GitHub poll
+ * round-robins every repository instead of starving some behind the same busy few.
+ */
+export async function listAllActiveRepositoriesForPolling(
+  database: D1Database,
+  limit = 15
+): Promise<RepositoryRow[]> {
+  const result = await database
+    .prepare(
+      `SELECT r.*
+       FROM repos r
+       JOIN maintainers m ON m.id = r.maintainer_id
+       WHERE r.active = 1
+         AND m.agent_enabled = 1
+       ORDER BY COALESCE(r.last_polled_at, '1970-01-01T00:00:00.000Z') ASC
+       LIMIT ?`
+    )
+    .bind(limit)
+    .all<RepositoryRow>();
+
+  return result.results;
+}
+
+/** Advances the poll cursor whether or not the repository had missed work. */
+export async function updateRepositoryLastPolledAt(
+  database: D1Database,
+  repositoryId: number,
+  now = new Date()
+): Promise<void> {
+  await database
+    .prepare("UPDATE repos SET last_polled_at = ? WHERE id = ?")
+    .bind(now.toISOString(), repositoryId)
+    .run();
+}
+
 export interface StalledPullRequest extends PullRequestEventRow {
   telegram_user_id: number;
   github_repository_id: number;
