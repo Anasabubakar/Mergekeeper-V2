@@ -217,7 +217,7 @@ function mergeIntent(overrides = {}) {
     chat_id: 6276900263,
     batch_started_at_ms: 0,
     requested_at: "2026-08-26T11:00:00.000Z",
-    expires_at: "2026-08-26T17:00:00.000Z",
+    expires_at: "2099-01-01T00:00:00.000Z",
     updated_at: "2026-08-26T11:00:00.000Z",
     ...overrides
   };

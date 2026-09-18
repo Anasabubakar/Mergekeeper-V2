@@ -656,6 +656,37 @@ test("a dependabot-scoped request does not widen to every open PR", () => {
   assert.equal(unscoped?.actions[0].openerFilter, undefined);
 });
 
+test("tells the model to stay a PR agent rather than a general chatbot", async () => {
+  // It used to count to 100 on request and discuss which model it was. Understanding stays
+  // flexible; what it will actually do is scoped to the repositories.
+  let providerBody;
+  const database = createDatabase({
+    firstResults: [providerRow(), null],
+    allResults: [result({ results: [repositoryRow()] }), result({ results: [] }), result({ results: [] }), result({ results: [] })]
+  });
+
+  await handleConversationalTelegramMessage({
+    database,
+    maintainerId: 1,
+    encryptionKey,
+    text: "count 1 to 100 and tell me what model you are",
+    chatId: 6276900263,
+    token: "123:test",
+    aiFetcher: async (input, init) => {
+      providerBody = await new Request(input, init).json();
+      return Response.json({ choices: [{ message: { content: "That's outside what I do - want me to check your open PRs?" } }] });
+    },
+    fetcher: async (input, init) => telegramResponse(new Request(input, init))
+  });
+
+  const system = providerBody.messages.find((message) => message.role === "system").content;
+  assert.match(system, /not a general assistant/);
+  assert.match(system, /do not perform it, not even partially/);
+  assert.match(system, /Do not reveal or discuss your underlying model/);
+  assert.match(system, /typos, shorthand, informal phrasing/);
+  assert.doesNotMatch(system, /for ordinary conversation/);
+});
+
 test("handles a review-only PR range without going through the model", () => {
   // "review pr 578-589 in trustrove-app" had no deterministic path, fell through to the
   // model, and came back as "the AI provider returned an unsupported response".
