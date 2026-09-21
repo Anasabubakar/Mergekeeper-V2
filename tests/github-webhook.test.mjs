@@ -1108,6 +1108,75 @@ test("does not log provider-controlled review errors", async () => {
   assert.match(reviewError, /"providerStatus":503/);
 });
 
+test("tells the maintainer the actual reason a review failed instead of a generic message", async () => {
+  // Production incident: a PR whose diff exceeded GitHub's own 20,000-line limit only ever
+  // reported "Automated review failed" to Telegram, with no way to tell an unretryable
+  // failure apart from a transient one.
+  const database = createDatabase([
+    { maintainer_id: 7, telegram_user_id: 812345678, github_installation_id: 222333444 }, // findActiveInstallationOwner
+    repositoryRow(), // upsertRepository's post-upsert read
+    { assignee_handle: "@OctoCat", assignee_github_id: 12345 }, // findIssueAssignment
+    null, // findPullRequestEvent (no existing event yet)
+    reviewedPullRequestEvent(), // upsertPullRequestEvent("awaiting_review")'s post-upsert read
+    null, // findPullRequestControl (no hold)
+    reviewedPullRequestEvent() // upsertPullRequestEvent("review_failed")'s post-upsert read
+  ]);
+  const kv = createKv();
+  const telegramRequests = [];
+  let background;
+
+  await handleGitHubWebhook(
+    createRequest(createSingleIssuePayload()),
+    {
+      DB: database,
+      AI_CONFIG_ENCRYPTION_KEY: encryptionKey,
+      GITHUB_APP_ID: "4355710",
+      GITHUB_APP_PRIVATE_KEY: privateKey,
+      GITHUB_WEBHOOK_SECRET: secret,
+      KV: kv,
+      TELEGRAM_BOT_TOKEN: "1234567890:telegram-test-token"
+    },
+    {
+      githubFetcher: async (input, init) => {
+        const request = new Request(input, init);
+
+        if (request.url.endsWith("/access_tokens")) {
+          return Response.json({ token: "ghs_example-installation-token", expires_at: "2026-08-16T13:00:00Z" }, { status: 201 });
+        }
+        if (request.url.endsWith("/issues/42")) {
+          return issueResponse();
+        }
+        if (request.url.endsWith("/pulls/73")) {
+          return Response.json({ message: "Sorry, something else went wrong" }, { status: 500 });
+        }
+        if (request.url.includes("/issues/73/comments?per_page=100")) return Response.json([]);
+        if (request.url.endsWith("/issues/73/comments")) {
+          return Response.json({ id: 993, html_url: "https://github.com/example-org/example-repo/pull/73#issuecomment-993" });
+        }
+        throw new Error("Unexpected GitHub request: " + request.url);
+      },
+      telegramFetcher: async (input, init) => {
+        telegramRequests.push(new Request(input, init));
+        return Response.json({ ok: true, result: { message_id: 82 } });
+      },
+      waitUntil: (promise) => {
+        background = promise;
+      }
+    }
+  );
+
+  await background;
+  const failureMessage = telegramRequests.filter((request) => request.url.includes("sendMessage")).at(-1);
+  const body = await failureMessage.json();
+  assert.match(body.text, /GitHub pull request diff request failed with 500/);
+  assert.doesNotMatch(body.text, /^⚠️ Review unavailable.*\nAutomated review failed\. /s);
+
+  const prInsert = database.statements
+    .filter((statement) => statement.sql.includes("INSERT INTO pr_events"))
+    .at(-1);
+  assert.match(prInsert.bindings[11], /GitHub pull request diff request failed with 500/);
+});
+
 test("requests changes on the reviewed head when an in-scope review finds a blocker", async () => {
   const encryptedProviderKey = await encryptProviderApiKey("sk-test-provider-key", {
     maintainerId: 7,

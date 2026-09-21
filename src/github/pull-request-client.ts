@@ -150,6 +150,15 @@ export async function getGitHubPullRequestDiff({
   );
 
   if (!response.ok) {
+    // GitHub hard-refuses the unified diff for very large pull requests (over ~20,000
+    // lines) with a 406, independent of our own byte cap below. Treated as "too large to
+    // review" like our own truncation, so it reaches the maintainer with a clear reason
+    // instead of surfacing as an opaque failure that would repeat identically on retry.
+    if (response.status === 406) {
+      await response.body?.cancel();
+      return { text: "", truncated: true };
+    }
+
     const detail = await readErrorDetail(response);
     throw new GitHubApiError(
       "GitHub pull request diff request failed with " + response.status + detail,

@@ -60,7 +60,25 @@ test("marks a streamed oversized diff as truncated at the byte limit", async () 
   assert.equal(result.text.length, 128 * 1024);
 });
 
-test("surfaces GitHub diff failures without exposing the installation token", async () => {
+test("treats a diff GitHub refuses as too large instead of throwing", async () => {
+  // GitHub hard-refuses the unified diff for very large PRs (over ~20,000 lines) with a
+  // 406, independent of our own byte cap. This must land in the same graceful "too large
+  // to review" path as our own truncation, not surface as an opaque, unretryable failure.
+  const result = await getGitHubPullRequestDiff({
+    owner: "example-org",
+    repository: "example-repo",
+    pullRequestNumber: 73,
+    token,
+    fetcher: async () =>
+      Response.json(
+        { message: "Sorry, the diff exceeded the maximum number of lines (20000)" },
+        { status: 406 }
+      )
+  });
+  assert.deepEqual(result, { text: "", truncated: true });
+});
+
+test("surfaces other GitHub diff failures without exposing the installation token", async () => {
   await assert.rejects(
     getGitHubPullRequestDiff({
       owner: "example-org",
@@ -69,16 +87,16 @@ test("surfaces GitHub diff failures without exposing the installation token", as
       token,
       fetcher: async () =>
         Response.json(
-          { message: "Diff is unavailable" },
-          { status: 406, headers: { "x-github-request-id": "diff-request-123" } }
+          { message: "Internal error" },
+          { status: 500, headers: { "x-github-request-id": "diff-request-123" } }
         )
     }),
     (error) => {
       assert.equal(error instanceof GitHubApiError, true);
-      assert.equal(error.status, 406);
+      assert.equal(error.status, 500);
       assert.equal(error.requestId, "diff-request-123");
       assert.equal(error.message.includes(token), false);
-      assert.match(error.message, /Diff is unavailable/);
+      assert.match(error.message, /Internal error/);
       return true;
     }
   );

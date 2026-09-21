@@ -1558,6 +1558,14 @@ async function handlePullRequestEvent(
       }
     } catch (error) {
       const providerError = error instanceof AiProviderError ? error : null;
+      // Never swallow the reason: a vague "review failed" with no detail leaves the
+      // maintainer unable to tell a one-off hiccup from a PR that will fail identically on
+      // every retry (e.g. a diff too large for GitHub to return at all).
+      const failureReason = providerError !== null
+        ? providerError.message
+        : error instanceof Error && error.message.trim().length > 0
+          ? error.message.slice(0, 500)
+          : "Automated review failed and requires another event or manual retry.";
       console.error(
         JSON.stringify({
           log: "pull_request_review_failed",
@@ -1582,9 +1590,7 @@ async function handlePullRequestEvent(
         openerGitHubId,
         status: "review_failed",
         scopeCheckResult: "pending",
-        reviewSummary: providerError === null
-          ? "Automated review failed and requires another event or manual retry."
-          : `Automated review failed: ${providerError.message}`,
+        reviewSummary: `Automated review failed: ${failureReason}`,
         assignmentStatus,
         lastDeliveryId: delivery
       });
@@ -1599,7 +1605,7 @@ async function handlePullRequestEvent(
           fullName +
           " #" +
           pullRequestNumber +
-          "\n" + (providerError === null ? "Automated review failed." : providerError.message) + " No approval or merge action was taken.",
+          "\n" + failureReason + " No approval or merge action was taken.",
         telegramFetcher
       });
       try {
