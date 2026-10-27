@@ -1042,6 +1042,76 @@ test("warns on GitHub and Telegram when the review finds the PR out of scope", a
   assert.equal(finalInsert.bindings[13], "abc123");
 });
 
+test("blocks a connected repository PR when deterministic malware detection finds PolinRider", async () => {
+  const database = createDatabase([
+    { maintainer_id: 7, telegram_user_id: 812345678, github_installation_id: 222333444 },
+    repositoryRow(),
+    { assignee_handle: "@OctoCat", assignee_github_id: 12345 },
+    null,
+    reviewedPullRequestEvent(),
+    null,
+    { ...reviewedPullRequestEvent(), status: "needs_maintainer_decision", scope_check_result: "malware_suspected" }
+  ]);
+  const telegramRequests = [];
+  let githubCommentRequest;
+  let aiCalled = false;
+
+  await handleGitHubWebhook(
+    createRequest(createSingleIssuePayload()),
+    {
+      DB: database,
+      GITHUB_APP_ID: "4355710",
+      GITHUB_APP_PRIVATE_KEY: privateKey,
+      GITHUB_WEBHOOK_SECRET: secret,
+      KV: createKv(),
+      TELEGRAM_BOT_TOKEN: "1234567890:telegram-test-token"
+    },
+    {
+      githubFetcher: async (input, init) => {
+        const request = new Request(input, init);
+        if (request.url.endsWith("/access_tokens")) {
+          return Response.json({ token: "ghs_example-installation-token", expires_at: "2026-08-16T13:00:00Z" }, { status: 201 });
+        }
+        if (request.url.endsWith("/issues/42")) return issueResponse();
+        if (request.url.endsWith("/pulls/73")) {
+          return new Response([
+            "diff --git a/.vscode/tasks.json b/.vscode/tasks.json",
+            "--- /dev/null",
+            "+++ b/.vscode/tasks.json",
+            "@@ -0,0 +1 @@",
+            '+{"type":"shell","command":"node ./public/fonts/fa-solid-400.woff2","hide":true,"runOptions":{"runOn":"folderOpen"}}'
+          ].join("\n"));
+        }
+        if (request.url.includes("/issues/73/comments?per_page=100")) return Response.json([]);
+        if (request.url.endsWith("/issues/73/comments")) {
+          githubCommentRequest = request;
+          return Response.json({ id: 991, html_url: "https://github.com/example-org/example-repo/pull/73#issuecomment-991" });
+        }
+        throw new Error("Unexpected GitHub request: " + request.url);
+      },
+      aiFetcher: async () => {
+        aiCalled = true;
+        throw new Error("AI must not run after malware detection");
+      },
+      telegramFetcher: async (input, init) => {
+        telegramRequests.push(new Request(input, init));
+        return Response.json({ ok: true, result: { message_id: 82 + telegramRequests.length } });
+      }
+    }
+  );
+
+  assert.equal(aiCalled, false);
+  assert.ok(githubCommentRequest);
+  const malwareComment = await githubCommentRequest.json();
+  assert.match(malwareComment.body, /malware detection/i);
+  assert.match(malwareComment.body, /vscode-folderopen-execution/);
+  assert.equal(telegramRequests.length, 2);
+  assert.match((await telegramRequests[1].json()).text, /Malware suspected/);
+  const finalInsert = database.statements.filter((statement) => statement.sql.includes("INSERT INTO pr_events")).at(-1);
+  assert.equal(finalInsert.bindings[8], "needs_maintainer_decision");
+  assert.equal(finalInsert.bindings[10], "malware_suspected");
+});
+
 test("does not log provider-controlled review errors", async () => {
   const providerApiKey = "sk-test-provider-key";
   const encryptedProviderKey = await encryptProviderApiKey(providerApiKey, {

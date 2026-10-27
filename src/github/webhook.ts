@@ -34,6 +34,7 @@ import {
   type PullRequestReviewResult
 } from "../review/llm-review.ts";
 import { reviewPullRequestWithFallback } from "../review/ai-fallback.ts";
+import { detectMalwareInPullRequestDiff, formatMalwareReviewComment } from "../review/malware-detection.ts";
 import { isAuthorizedReviewTrigger, parseReviewTriggerComment } from "./comment-trigger.ts";
 import { approveGitHubWorkflowRun } from "./workflow-run-client.ts";
 import { evaluateMergeDecision, type MergeDecisionOutcome } from "../review/merge-decision.ts";
@@ -1363,48 +1364,6 @@ async function handlePullRequestEvent(
       return;
     }
 
-    if (env.AI_CONFIG_ENCRYPTION_KEY === undefined) {
-      throw new Error("AI provider credential decryption is unavailable");
-    }
-
-    const providers = await listAiProviders(
-      env.DB,
-      installationOwner.maintainerId,
-      env.AI_CONFIG_ENCRYPTION_KEY
-    );
-
-    if (providers.length === 0) {
-      await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
-        pullRequestId,
-        prNumber: pullRequestNumber,
-        linkedIssueId: issue.id,
-        linkedIssueNumber: issue.number,
-        openerHandle,
-        openerGitHubId,
-        status: "awaiting_ai_provider",
-        scopeCheckResult: "pending",
-        reviewSummary: "AI provider configuration is required before review.",
-        assignmentStatus,
-        lastDeliveryId: delivery
-      });
-      await sendPullRequestNotification({
-        database: env.DB,
-        token: env.TELEGRAM_BOT_TOKEN,
-        maintainerTelegramUserId: installationOwner.telegramUserId,
-        repoId: repositoryRow.id,
-        pullRequestNumber,
-        text:
-          "\u26a0\ufe0f Review paused \u2014 " +
-          fullName +
-          " #" +
-          pullRequestNumber +
-          "\nAI provider is not configured. Use /ai to connect one.",
-        telegramFetcher
-      });
-      await completeDelivery(env.KV, deliveryKey);
-      return;
-    }
-
     try {
       const diff = await getGitHubPullRequestDiff({
         owner,
@@ -1445,6 +1404,101 @@ async function handlePullRequestEvent(
             pullRequestNumber +
             "\n" +
             summary,
+          telegramFetcher
+        });
+        await completeDelivery(env.KV, deliveryKey);
+        return;
+      }
+
+      const malwareScan = detectMalwareInPullRequestDiff(diff.text);
+      if (malwareScan.findings.length > 0) {
+        await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
+          pullRequestId,
+          prNumber: pullRequestNumber,
+          linkedIssueId: issue.id,
+          linkedIssueNumber: issue.number,
+          openerHandle,
+          openerGitHubId,
+          status: "needs_maintainer_decision",
+          scopeCheckResult: "malware_suspected",
+          reviewSummary: malwareScan.summary,
+          assignmentStatus,
+          lastReviewedHeadSha: headSha,
+          lastDeliveryId: delivery
+        });
+
+        const comment = formatMalwareReviewComment(malwareScan, headSha);
+        try {
+          await upsertGitHubIssueComment({
+            owner,
+            repository: name,
+            issueNumber: pullRequestNumber,
+            token: installationToken.token,
+            marker: "<!-- mergekeeper:malware-detection -->",
+            body: comment,
+            fetcher: githubFetcher
+          });
+        } catch (error) {
+          logReviewActionFailure(fullName, pullRequestNumber, "malware_detection_comment", error);
+        }
+
+        await sendPullRequestNotification({
+          database: env.DB,
+          token: env.TELEGRAM_BOT_TOKEN,
+          maintainerTelegramUserId: installationOwner.telegramUserId,
+          repoId: repositoryRow.id,
+          pullRequestNumber,
+          text: [
+            "\ud83d\udea8 Malware suspected \u2014 " + fullName + " #" + pullRequestNumber,
+            malwareScan.summary,
+            ...malwareScan.findings.slice(0, 5).map((finding) => "\u2022 " + finding.rule + " in " + finding.path),
+            "MergeKeeper blocked review and merge. Do not run this branch until it is investigated."
+          ].join("\n"),
+          telegramFetcher
+        });
+        await completeDelivery(env.KV, deliveryKey);
+        return;
+      }
+
+      // Malware detection is deterministic and provider-independent, so it runs before
+      // pausing for missing AI configuration. A connected repository remains protected
+      // even when the maintainer has not configured an LLM yet.
+      if (env.AI_CONFIG_ENCRYPTION_KEY === undefined) {
+        throw new Error("AI provider credential decryption is unavailable");
+      }
+
+      const providers = await listAiProviders(
+        env.DB,
+        installationOwner.maintainerId,
+        env.AI_CONFIG_ENCRYPTION_KEY
+      );
+
+      if (providers.length === 0) {
+        await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
+          pullRequestId,
+          prNumber: pullRequestNumber,
+          linkedIssueId: issue.id,
+          linkedIssueNumber: issue.number,
+          openerHandle,
+          openerGitHubId,
+          status: "awaiting_ai_provider",
+          scopeCheckResult: "pending",
+          reviewSummary: "AI provider configuration is required before review.",
+          assignmentStatus,
+          lastDeliveryId: delivery
+        });
+        await sendPullRequestNotification({
+          database: env.DB,
+          token: env.TELEGRAM_BOT_TOKEN,
+          maintainerTelegramUserId: installationOwner.telegramUserId,
+          repoId: repositoryRow.id,
+          pullRequestNumber,
+          text:
+            "\u26a0\ufe0f Review paused \u2014 " +
+            fullName +
+            " #" +
+            pullRequestNumber +
+            "\nAI provider is not configured. Use /ai to connect one.",
           telegramFetcher
         });
         await completeDelivery(env.KV, deliveryKey);
