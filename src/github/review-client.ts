@@ -1,3 +1,4 @@
+import { requireWritePermission } from "../review/oss-policy.ts";
 import { GitHubApiError } from "./app-auth.ts";
 
 const GITHUB_API_URL = "https://api.github.com";
@@ -194,6 +195,7 @@ export async function createGitHubPullRequestReview({
   fetcher?: typeof fetch;
 }): Promise<GitHubReviewSubmission> {
   assertCommonInput(owner, repository, pullRequestNumber, token);
+  if (event !== "COMMENT") requireWritePermission(owner);
   assertBody(body);
 
   if (commitId !== undefined && commitId.length === 0) {

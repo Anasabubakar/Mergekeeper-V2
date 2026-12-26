@@ -1,3 +1,4 @@
+import { requireWritePermission } from "../review/oss-policy.ts";
 import { GitHubApiError } from "./app-auth.ts";
 
 const GITHUB_API_URL = "https://api.github.com";
@@ -26,6 +27,7 @@ export async function approveGitHubWorkflowRun({
   token: string;
   fetcher?: typeof fetch;
 }): Promise<void> {
+  requireWritePermission(owner);
   if (!Number.isSafeInteger(runId) || runId <= 0) {
     throw new TypeError("GitHub workflow run ID must be a positive integer");
   }

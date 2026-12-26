@@ -1,3 +1,4 @@
+import { usesOssPolicy } from "../review/oss-policy.ts";
 import { verifyGitHubWebhookSignature } from "./webhook-signature.ts";
 import { findActiveInstallationOwner } from "../db/onboarding.ts";
 import {
@@ -45,7 +46,7 @@ import { sendPullRequestNotification } from "../telegram/pr-notify.ts";
 import { createGitHubInstallationToken, GitHubApiError } from "./app-auth.ts";
 import { isDependencyBotHandle } from "./dependency-bot.ts";
 import { getGitHubIssue, type GitHubIssue } from "./issue-client.ts";
-import { extractLinkedIssueNumbers } from "./linked-issues.ts";
+import { extractClosingIssues, extractLinkedIssueNumbers } from "./linked-issues.ts";
 import { getGitHubPullRequestDiff, getGitHubPullRequestReviewContext } from "./pull-request-client.ts";
 import {
   createGitHubPullRequestReview,
@@ -477,6 +478,7 @@ async function handleWorkflowRunApprovalEvent(
 
   const repository = isRecord(payload.repository) ? payload.repository : null;
   const installation = isRecord(payload.installation) ? payload.installation : null;
+  if (isRecord(repository?.owner) && usesOssPolicy(stringValue(repository.owner.login) ?? "")) return;
   const runId = numberValue(workflowRun.id);
   const repositoryId = numberValue(repository?.id);
   const installationId = numberValue(installation?.id);
@@ -1084,10 +1086,10 @@ async function handlePullRequestEvent(
     return;
   }
 
-  const linkedIssueNumbers = extractLinkedIssueNumbers(
-    pullRequestBody,
-    fullName
-  );
+  const advisory = usesOssPolicy(owner);
+  const linkedIssueNumbers = advisory
+    ? extractClosingIssues(pullRequestBody, fullName)
+    : extractLinkedIssueNumbers(pullRequestBody, fullName);
 
   const installationOwner = await findActiveInstallationOwner(env.DB, installationId);
 
@@ -1125,7 +1127,10 @@ async function handlePullRequestEvent(
       await recordMergeIntentBranchUpdate(env.DB, pendingIntent.id, headSha, false);
     }
 
-    if (linkedIssueNumbers.length === 0) {
+    if (linkedIssueNumbers.length === 0 || (advisory && linkedIssueNumbers.length > 10)) {
+      const issueHint = linkedIssueNumbers.length > 10
+        ? "Split this PR into smaller changes. MergeKeeper reviews up to 10 closing references per PR."
+        : "Add a closing reference such as `Closes #123` in the PR description for each open issue in this repository.";
       await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
         pullRequestId,
         prNumber: pullRequestNumber,
@@ -1133,18 +1138,32 @@ async function handlePullRequestEvent(
         openerGitHubId,
         status: "missing_linked_issue",
         scopeCheckResult: "needs_maintainer_decision",
-        reviewSummary: "No linked issue was found in the pull request description.",
+        reviewSummary: advisory ? issueHint : "No linked issue was found in the pull request description.",
         // Persisted so CI events can find this row by SHA; leaving it NULL is why these
         // PRs used to be unreachable from the CI webhook entirely.
         lastReviewedHeadSha: headSha,
         lastDeliveryId: delivery
       });
 
+      if (advisory && env.GITHUB_APP_ID && env.GITHUB_APP_PRIVATE_KEY) {
+        try {
+          const auth = await createGitHubInstallationToken({
+            appId: env.GITHUB_APP_ID, installationId, privateKey: env.GITHUB_APP_PRIVATE_KEY, fetcher: githubFetcher
+          });
+          await upsertGitHubIssueComment({
+            owner, repository: name, issueNumber: pullRequestNumber, token: auth.token,
+            marker: "<!-- mergekeeper:issue-check -->", body: "<!-- mergekeeper:issue-check -->\n" + issueHint,
+            fetcher: githubFetcher
+          });
+        } catch (error) {
+          logReviewActionFailure(fullName, pullRequestNumber, "issue_guidance", error);
+        }
+      }
       const dependencyBot = isDependencyBotHandle(openerHandle);
 
       // Standing per-repo policy: dependency bumps never link an issue, so asking every
       // time is pure noise once the maintainer has opted this repository in.
-      if (dependencyBot && repositoryRow.dependency_bot_auto === 1) {
+      if (!advisory && dependencyBot && repositoryRow.dependency_bot_auto === 1) {
         await recordMergeIntent({
           database: env.DB,
           maintainerId: installationOwner.maintainerId,
@@ -1161,8 +1180,9 @@ async function handlePullRequestEvent(
         return;
       }
 
-      const escalation =
-        "\u26a0\ufe0f Missing issue \u2014 " +
+      const escalation = advisory
+        ? fullName + " #" + pullRequestNumber + " · " + issueHint
+        : "\u26a0\ufe0f Missing issue \u2014 " +
         fullName +
         " #" +
         pullRequestNumber +
@@ -1216,6 +1236,24 @@ async function handlePullRequestEvent(
       token: installationToken.token,
       githubFetcher
     });
+
+    if (advisory && (failedNumbers.length > 0 || resolvedIssues.some((issue) => issue.state !== "open"))) {
+      const invalid = [...failedNumbers, ...resolvedIssues.filter((issue) => issue.state !== "open").map((issue) => issue.number)];
+      const summary = "Could not verify open issues " + invalid.map((n) => "#" + n).join(", ") +
+        ". Check the closing references and retry the review.";
+      await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
+        pullRequestId, prNumber: pullRequestNumber, openerHandle, openerGitHubId,
+        status: "linked_issue_unresolved", scopeCheckResult: "needs_maintainer_decision",
+        reviewSummary: summary, lastDeliveryId: delivery
+      });
+      await upsertGitHubIssueComment({
+        owner, repository: name, issueNumber: pullRequestNumber, token: installationToken.token,
+        marker: "<!-- mergekeeper:issue-check -->", body: "<!-- mergekeeper:issue-check -->\n" + summary,
+        fetcher: githubFetcher
+      });
+      await completeDelivery(env.KV, deliveryKey);
+      return;
+    }
 
     if (resolvedIssues.length === 0) {
       await upsertPullRequestEvent(env.DB, installationOwner.maintainerId, repositoryRow.id, {
@@ -1522,7 +1560,7 @@ async function handlePullRequestEvent(
         providers,
         input: {
           repository: fullName,
-          reviewStrictness: repositoryRow.review_strictness ?? "standard",
+          reviewStrictness: advisory ? "strict" : repositoryRow.review_strictness ?? "standard",
           customGuidance: repositoryRow.custom_guidance,
           issueScopeNote: issueControl?.scope_note ?? null,
           conventions: memories.map((memory) => memory.content),
@@ -1590,7 +1628,7 @@ async function handlePullRequestEvent(
             pullRequestNumber,
             issueNumber: issue.number,
             reviewSummary: reviewedEvent.review_summary ?? review.summary,
-            ciStatus: decision === "ci_failing" ? "failing" : decision === "ci_pending" ? "pending" : decision === "ci_missing" ? "missing" : reviewedEvent.ci_status,
+            ciStatus: decision === "reviewed" ? "passing" : decision === "ci_failing" ? "failing" : decision === "ci_pending" ? "pending" : decision === "ci_missing" ? "missing" : reviewedEvent.ci_status,
             action: formatReviewDecisionAction(decision),
             fetcher: telegramFetcher
           });
@@ -1855,6 +1893,7 @@ async function applyReviewResult({
       logReviewActionFailure(repository, pullRequestNumber, "needs_changes_comment", error);
     }
 
+    if (usesOssPolicy(owner)) return event;
     try {
       await createGitHubPullRequestReview({
         owner,
@@ -1964,6 +2003,7 @@ function formatReviewDecisionAction(decision: MergeDecisionOutcome): string {
     case "ci_failing": return "Waiting for CI to pass before merge.";
     case "ci_pending": return "Waiting for CI to finish before merge.";
     case "ci_missing": return "No CI result was reported; maintainer action is required.";
+    case "reviewed": return "Review complete. CI passed. A maintainer decides on GitHub.";
     case "approved": return "Approved; automatic merging is disabled for this repository.";
     case "held": return "Held by maintainer; no merge action was taken.";
     case "head_changed": return "The PR changed during review; it needs another review.";
@@ -2163,7 +2203,7 @@ function isReviewablePullRequestAction(
 }
 
 function isTerminalReviewStatus(status: string): boolean {
-  return ["awaiting_ci", "needs_changes", "needs_maintainer_decision", "out_of_scope"].includes(
+  return ["reviewed", "awaiting_ci", "needs_changes", "needs_maintainer_decision", "out_of_scope"].includes(
     status
   );
 }

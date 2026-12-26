@@ -1,14 +1,14 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "mergekeeper-v2",
+  "name": "mergekeeper-anas",
   "main": "src/index.ts",
   "compatibility_date": "2026-08-16",
   "compatibility_flags": ["nodejs_compat"],
   "vars": {
-    "GITHUB_APP_ID": "4355710",
-    "GITHUB_APP_SLUG": "mergekeeper",
-    "TELEGRAM_MAINTAINER_ID": "6276900263",
-    "TELEGRAM_BOT_USERNAME": "MergeKeeperBot"
+    "GITHUB_APP_ID": "SET_APP_ID",
+    "GITHUB_APP_SLUG": "SET_APP_SLUG",
+    "TELEGRAM_MAINTAINER_ID": "SET_TELEGRAM_USER_ID",
+    "TELEGRAM_BOT_USERNAME": "SET_BOT_USERNAME"
   },
   "secrets": {
     "required": [
@@ -52,15 +52,15 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "mergekeeper-v2",
-      "database_id": "cdc59d71-517d-4062-9cda-2206e934e283",
+      "database_name": "mergekeeper-anas",
+      "database_id": "00000000-0000-0000-0000-000000000000",
       "migrations_dir": "migrations"
     }
   ],
   "kv_namespaces": [
     {
       "binding": "KV",
-      "id": "4e32087b149c413a90aa91351eddd0e7"
+      "id": "00000000000000000000000000000000"
     }
   ],
   // Safety nets only; webhooks remain the primary path. The 5-minute sweep re-checks work

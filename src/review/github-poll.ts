@@ -17,7 +17,7 @@ const MAX_MISSED_PULL_REQUESTS_PER_RUN = 20;
  * are worth re-reviewing on a new head: the rest are waiting on a human decision, and
  * re-triggering them would just repeat an escalation the maintainer has already seen.
  */
-const REVIEWED_STATUSES = new Set(["awaiting_ci", "needs_changes", "out_of_scope"]);
+const REVIEWED_STATUSES = new Set(["reviewed", "awaiting_ci", "needs_changes", "out_of_scope"]);
 
 type PollEnv = Pick<
   Env,
