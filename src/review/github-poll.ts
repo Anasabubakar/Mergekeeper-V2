@@ -37,6 +37,7 @@ export async function pollForMissedPullRequestUpdates(
   env: PollEnv,
   dependencies: {
     githubFetcher?: typeof fetch;
+    allowRepository?: (fullName: string, token: string) => Promise<boolean>;
     aiFetcher?: typeof fetch;
     telegramFetcher?: typeof fetch;
     now?: Date;
@@ -69,6 +70,7 @@ export async function pollForMissedPullRequestUpdates(
         installationTokens.set(repository.github_installation_id, token);
       }
 
+      if (dependencies.allowRepository && !(await dependencies.allowRepository(repository.full_name, token))) continue;
       const openPullRequests = await listGitHubOpenPullRequests({
         owner: repository.owner,
         repository: repository.name,

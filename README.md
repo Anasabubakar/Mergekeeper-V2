@@ -5,7 +5,7 @@ MergeKeeper is a webhook-driven GitHub PR review agent controlled through Telegr
 ## Anas’s open-source defaults
 
 Every selected repository under **Anasabubakar** inherits the same advisory policy.
-The GitHub App installation controls enrollment. Do not install this fork on other owners or organizations, where upstream automation remains active.
+Enrollment requires both GitHub App access and an explicit OSS_REPOS entry. Do not install this fork on other owners or organizations, where upstream automation remains active.
 
 - Include an explicit closing reference per issue in the PR description, for example `Fixes #12, closes #15`. Bare mentions, quoted examples and other repositories do not count. Use at most ten. A failed lookup, closed issue or PR number pauses review.
 - Address each issue, explain how to reproduce the original problem and include tests for behavior changes. Include accessibility and responsive evidence for UI work. Describe rollout and rollback for data changes.
@@ -38,11 +38,17 @@ A review tries each configured provider in order, so a rate-limited, overloaded,
 - `/ai remove <id>` / `/ai disable <id>` / `/ai enable <id>`
 - `/ai reorder <id> <id> ...` - set the order reviews try them in
 
-## Fresh installation
+## Run on a VPS
 
-1. Create a dedicated Worker, D1 database and KV namespace. Replace the two zero IDs and all four SET_ placeholders in a private deployment copy of wrangler.jsonc. Never reuse upstream bindings or credentials.
-2. Create a private GitHub App. Use `/github/setup` for setup and `/webhooks/github` for signed webhook deliveries on the Worker URL. Grant read access for code, PRs, checks, commit statuses and Actions, plus Issues write for PR comments. Subscribe to PRs, issue comments, checks, statuses and workflow events. Leave code and Actions write disabled.
-3. Configure the five required Worker secrets listed in wrangler.jsonc using secret storage. Use independent webhook secrets and a random 32-byte base64url key without padding for AI configuration. Register the Telegram bot webhook at `/webhooks/telegram` with its matching secret token.
-4. Run `npm ci`, `npm run check` and `npm run deploy:dry-run`. Apply D1 migrations to the fresh database. Inspect the maintainers table for upstream seed accounts. Before enabling webhooks, ensure only your own numeric Telegram user ID is provisioned in maintainers.telegram_user_id. Verify bindings and run `npm run deploy`. Check `/health`.
-5. In the private bot chat use `/ai` and `/connect`. Select a single pilot repository. Test missing and valid closing links, a failing test, a green build and a second push. Verify the bot comments without approving or merging. Expand the selected repository list after the pilot. Add future projects there too.
-6. To stop reviews, suspend the App installation and disable the Worker cron triggers. Remove individual repositories from the installation to opt out. Roll back the Worker to a known advisory version only.
+The default deployment uses a single Node 24 process and SQLite with a persistent Docker volume. No Cloudflare account, npm install, external database or cron service is needed. The VPS supports private Telegram control, GitHub webhooks, polling and review. Worker-specific remote MCP, group chats and additional maintainer invites are outside this mode.
+
+1. Use a dedicated hostname with HTTPS. Reverse proxy to `127.0.0.1:8787`, preserve webhook headers and raw bodies, allow up to 25 MiB and avoid logging query strings on the setup route.
+2. Create a dedicated private GitHub App. Set the setup URL to `/github/setup` and webhook URL to `/webhooks/github` under that origin. Give read access for code, pull requests, checks, statuses and Actions, plus Issues write for PR comments. Subscribe to PRs, issue comments, checks, statuses and workflow events. Leave code and Actions write disabled.
+3. Copy `.env.example` to `.env` and restrict it to the deploying user. Save the App private key as `app.pem` readable only by the service UID (1000 in the image). Keep both outside Git. Use a fresh Telegram bot, its username without @, and your numeric Telegram user ID.
+4. Set PUBLIC_ORIGIN to the HTTPS origin without trailing slash. List only maintained public projects in OSS_REPOS, comma-separated like `Anasabubakar/glance,Anasabubakar/Butler-2.0`. Start with one pilot. Generate three independent values by running `node -p "require('node:crypto').randomBytes(32).toString('base64url')"` three times. Use one for each webhook secret and one for the encryption key. Match the GitHub secret in the App settings. Back up the encryption key separately.
+5. Run `docker compose up -d --build`. Check `docker compose ps`, then GET /health locally and over HTTPS. Set REGISTER_TELEGRAM=1 and run `docker compose up -d` to register the Telegram webhook. Verify /start in private chat. Run /ai and /connect. Select only the repositories listed in OSS_REPOS.
+6. Test a PR missing a closing reference, edit it to close an open issue, then push a second commit. Confirm advisory comments and CI results without approval or merge. To enroll another project, update OSS_REPOS, recreate the service and then grant selected App access. To remove one, revoke App access and remove its entry. Keep the two lists synchronized.
+
+Run `node --test tests/vps.test.mjs tests/oss-policy.test.mjs` with Node 24. For a native install run `node --env-file=.env vps/server.mjs` under a service manager with a persistent working directory. The server binds to loopback by default. It checks pending work every five minutes and polls for missed PR updates every fifteen minutes.
+
+Before upgrading, stop the service and back up the entire state volume, configuration and key securely. To roll back, stop the service, restore that backup and rebuild the previous trusted commit. Never use `docker compose down -v` on production data.
