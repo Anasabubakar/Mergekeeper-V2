@@ -2,14 +2,16 @@
 
 MergeKeeper is a webhook-driven GitHub PR review agent controlled through Telegram.
 
-## Phase-one stack
+## Anas’s open-source defaults
 
-- Cloudflare Workers with TypeScript
-- Cloudflare D1 for durable state and agent memory
-- Cloudflare KV for cache and webhook-event deduplication
-- Wrangler for local development and deployment
+Every selected repository under **Anasabubakar** inherits the same advisory policy.
+Enrollment requires both GitHub App access and an explicit OSS_REPOS entry. Do not install this fork on other owners or organizations, where upstream automation remains active.
 
-The Worker currently exposes `GET /health`. It verifies the configured D1 and KV bindings without writing data.
+- Include an explicit closing reference per issue in the PR description, for example `Fixes #12, closes #15`. Bare mentions, quoted examples and other repositories do not count. Use at most ten. A failed lookup, closed issue or PR number pauses review.
+- Address each issue, explain how to reproduce the original problem and include tests for behavior changes. Include accessibility and responsive evidence for UI work. Describe rollout and rollback for data changes.
+- Reviews distinguish actionable defects from preferences. The model checks scope, tests, permissions, privacy, compatibility and failure paths. These are review instructions, not proof of correctness.
+- Missing CI and skipped-only runs remain unverified. Deployment authorization failures count as failures. Review comments and CI results are separate. Maintainers approve workflows, close, approve and merge manually. Dependency bots follow the same rules.
+- Use `/repo` for extra project guidance. Re-review after edits with `@YOUR_APP_SLUG review`. The bot sends review context including diffs to configured AI providers. Enroll only projects approved for this processing.
 
 ## AI provider setup
 
@@ -36,32 +38,17 @@ A review tries each configured provider in order, so a rate-limited, overloaded,
 - `/ai remove <id>` / `/ai disable <id>` / `/ai enable <id>`
 - `/ai reorder <id> <id> ...` - set the order reviews try them in
 
-## GitHub App configuration
+## Run on a VPS
 
-Two things are configured on github.com rather than in this repository:
+The default deployment uses a single Node 24 process and SQLite with a persistent Docker volume. No Cloudflare account, npm install, external database or cron service is needed. The VPS supports private Telegram control, GitHub webhooks, polling and review. Worker-specific remote MCP, group chats and additional maintainer invites are outside this mode.
 
-**Permissions.** Approving a first-time contributor's stalled workflow run needs the `actions: write` permission. Add it under Developer settings → GitHub Apps → the app → Permissions & events; existing installations must accept the updated grant before the approval takes effect.
+1. Use a dedicated hostname with HTTPS. Reverse proxy to `127.0.0.1:8787`, preserve webhook headers and raw bodies, allow up to 25 MiB and avoid logging query strings on the setup route.
+2. Create a dedicated private GitHub App. Set the setup URL to `/github/setup` and webhook URL to `/webhooks/github` under that origin. Give read access for code, pull requests, checks, statuses and Actions, plus Issues write for PR comments. Subscribe to PRs, issue comments, checks, statuses and workflow events. Leave code and Actions write disabled.
+3. Copy `.env.example` to `.env` and restrict it to the deploying user. Save the App private key as `app.pem` readable only by the service UID (1000 in the image). Keep both outside Git. Use a fresh Telegram bot, its username without @, and your numeric Telegram user ID.
+4. Set PUBLIC_ORIGIN to the HTTPS origin without trailing slash. List only maintained public projects in OSS_REPOS, comma-separated like `Anasabubakar/glance,Anasabubakar/Butler-2.0`. Start with one pilot. Generate three independent values by running `node -p "require('node:crypto').randomBytes(32).toString('base64url')"` three times. Use one for each webhook secret and one for the encryption key. Match the GitHub secret in the App settings. Back up the encryption key separately.
+5. Run `docker compose up -d --build`. Check `docker compose ps`, then GET /health locally and over HTTPS. Set REGISTER_TELEGRAM=1 and run `docker compose up -d` to register the Telegram webhook. Verify /start in private chat. Run /ai and /connect. Select only the repositories listed in OSS_REPOS.
+6. Test a PR missing a closing reference, edit it to close an open issue, then push a second commit. Confirm advisory comments and CI results without approval or merge. To enroll another project, update OSS_REPOS, recreate the service and then grant selected App access. To remove one, revoke App access and remove its entry. Keep the two lists synchronized.
 
-**App icon.** MergeKeeper always acts as its own bot identity - every write authenticates with a GitHub App JWT and installation token (`src/github/app-auth.ts`), never a personal token. If its comments show a maintainer's personal photo, that is the App's icon, which GitHub defaults to the creator's avatar. Change it once under Developer settings → GitHub Apps → the app → General → App icon. One App serves every installation, so that single change applies across all repositories; there is no per-repository icon.
+Run `node --test tests/vps.test.mjs tests/oss-policy.test.mjs` with Node 24. For a native install run `node --env-file=.env vps/server.mjs` under a service manager with a persistent working directory. The server binds to loopback by default. It checks pending work every five minutes and polls for missed PR updates every fifteen minutes.
 
-## Asking for a review from GitHub
-
-Webhooks are the primary path, but a delivery can be dropped. Commenting `@mergekeeper review` on a pull request runs a fresh review. The PR author can trigger a review of their own PR; anyone else needs write access to the repository. A 15-minute poll also picks up pull requests whose webhook never arrived at all.
-
-## Local development
-
-```sh
-npm install
-npm run cf-typegen
-npm run dev
-```
-
-Wrangler runs against local D1 and KV storage by default. Use `npm run check` for generated binding types and TypeScript validation.
-
-## Deployment
-
-```sh
-npm run deploy
-```
-
-Deployments use the Cloudflare account-bound D1 and KV resources configured in `wrangler.jsonc`. Secrets will be added through Wrangler in their respective integration phases and are not stored in this repository.
+Before upgrading, stop the service and back up the entire state volume, configuration and key securely. To roll back, stop the service, restore that backup and rebuild the previous trusted commit. Never use `docker compose down -v` on production data.

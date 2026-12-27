@@ -1,3 +1,4 @@
+import { usesOssPolicy } from "../review/oss-policy.ts";
 import {
   claimPullRequestDecision,
   completePullRequestDecision,
@@ -27,6 +28,7 @@ import {
 } from "../messages/templates.ts";
 
 export type MergeDecisionOutcome =
+  | "reviewed"
   | "approved"
   | "branch_updating"
   | "ci_failing"
@@ -182,6 +184,12 @@ export async function evaluateMergeDecision({
   }
 
   try {
+    if (usesOssPolicy(repository.owner)) {
+      const completed = await completePullRequestDecision(
+        database, maintainerId, repository.id, pullRequest.github_pull_request_id, "reviewed"
+      );
+      return completed ? "reviewed" : "decision_failed";
+    }
     const reviewSummary = pullRequest.review_summary ?? "Automated review passed.";
     await createGitHubPullRequestReview({
       owner: repository.owner,

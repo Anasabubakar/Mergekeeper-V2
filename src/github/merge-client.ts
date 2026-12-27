@@ -1,3 +1,4 @@
+import { requireWritePermission } from "../review/oss-policy.ts";
 import { GitHubApiError } from "./app-auth.ts";
 
 const GITHUB_API_URL = "https://api.github.com";
@@ -102,6 +103,7 @@ export async function updateGitHubPullRequestBranch({
   fetcher?: typeof fetch;
 }): Promise<{ message: string }> {
   assertCommonInput(owner, repository, pullRequestNumber, token);
+  requireWritePermission(owner);
 
   if (expectedHeadSha.length === 0 || /\s/.test(expectedHeadSha)) {
     throw new TypeError("GitHub expected head SHA must be a non-empty token");
@@ -150,6 +152,7 @@ export async function mergeGitHubPullRequest({
   fetcher?: typeof fetch;
 }): Promise<GitHubMergeResult> {
   assertCommonInput(owner, repository, pullRequestNumber, token);
+  requireWritePermission(owner);
 
   if (headSha.length === 0 || /\s/.test(headSha)) {
     throw new TypeError("GitHub reviewed head SHA must be a non-empty token");
@@ -212,6 +215,7 @@ export async function closeGitHubPullRequest({
   fetcher?: typeof fetch;
 }): Promise<GitHubCloseResult> {
   assertCommonInput(owner, repository, pullRequestNumber, token);
+  requireWritePermission(owner);
 
   const response = await fetcher(
     GITHUB_API_URL +

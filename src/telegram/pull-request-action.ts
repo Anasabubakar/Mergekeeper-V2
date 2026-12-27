@@ -1,3 +1,4 @@
+import { usesOssPolicy } from "../review/oss-policy.ts";
 import { createGitHubInstallationToken, GitHubApiError } from "../github/app-auth.ts";
 import { getGitHubCiStatus } from "../github/ci-client.ts";
 import {
@@ -103,6 +104,13 @@ export async function executePullRequestAction({
     return {
       outcome: "pull_request_action_blocked",
       message: `Repository not connected - ${command.repository}`
+    };
+  }
+
+  if (usesOssPolicy(repository.owner) && command.kind !== "comment") {
+    return {
+      outcome: "pull_request_action_blocked",
+      message: "MergeKeeper is review-only. Use GitHub to close or merge this PR."
     };
   }
 

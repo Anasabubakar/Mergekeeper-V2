@@ -9,7 +9,7 @@ test("treats a pull request with no recorded event as missed", () => {
 });
 
 test("treats a reviewed pull request with a newer head as missed", () => {
-  for (const status of ["awaiting_ci", "needs_changes", "out_of_scope"]) {
+  for (const status of ["reviewed", "awaiting_ci", "needs_changes", "out_of_scope"]) {
     assert.equal(
       isMissedPullRequest({ status, last_reviewed_head_sha: "old-sha" }, "new-sha"),
       true,
@@ -19,7 +19,7 @@ test("treats a reviewed pull request with a newer head as missed", () => {
 });
 
 test("leaves an already-reviewed head alone", () => {
-  for (const status of ["awaiting_ci", "needs_changes", "out_of_scope"]) {
+  for (const status of ["reviewed", "awaiting_ci", "needs_changes", "out_of_scope"]) {
     assert.equal(
       isMissedPullRequest({ status, last_reviewed_head_sha: "same-sha" }, "same-sha"),
       false,

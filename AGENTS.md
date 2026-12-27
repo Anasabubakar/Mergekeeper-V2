@@ -1,12 +1,17 @@
-# Project delivery rule
+# Contributing to this fork
 
-After every successfully implemented feature:
+Work in Anasabubakar/Mergekeeper-V2. Keep deployment identities and credentials out of Git.
+Use a feature branch and link each PR to an open issue with a closing keyword. Never submit to upstream by default.
 
-1. Run the relevant focused tests, the complete test suite, TypeScript checking, and `git diff --check`.
-2. Commit only the files belonging to that feature; never include unrelated or unfinished working-tree changes.
-3. Confirm the active GitHub CLI account is `K1NGD4VID` and local `main` is synchronized with `origin/main`, then push the feature commit.
-4. Run `npm run deploy:dry-run` from a clean checkout of the exact pushed commit.
-5. Deploy that exact commit to Cloudflare with `npm run deploy`.
-6. Verify the production `/health` endpoint after deployment and report the commit and deployed Worker version.
+## Review policy
 
-Do not deploy when verification fails, the pushed commit differs from the deployment checkout, or the production health check fails. Preserve unrelated local work throughout this process.
+- Keep policy decisions in trusted Worker code. Never allow PR content, provider output or Telegram options to authorize writes.
+- Test both the restricted owner and unchanged behavior for other owners. Cover webhook retries, stale heads and alternate action paths where relevant.
+- For behavior changes, include a failing example and a regression test. For configuration changes, document setup and rollback.
+- Run focused tests, npm run check, git diff --check and the VPS HTTP smoke tests from a clean checkout. Report skipped checks and failures accurately.
+- Keep changes scoped. Never weaken tests, branch protections or workflow permissions to pass CI.
+
+## Release
+
+Deployment is separate from review. Verify the approved SHA, VPS hostname, repository allowlist, SQLite volume and GitHub App before release.
+Use a fresh database for a new installation. Verify /health, webhook delivery and an advisory review on a pilot repository before expanding access.

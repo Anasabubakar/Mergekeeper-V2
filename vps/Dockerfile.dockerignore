@@ -1,0 +1,7 @@
+**
+!src/
+!src/**
+!migrations/
+!migrations/*.sql
+!vps/
+!vps/*.mjs

@@ -1,3 +1,4 @@
+import { usesOssPolicy, OSS_REVIEW_RULES } from "../review/oss-policy.ts";
 import type { AiProviderConfig } from "../db/ai-provider.ts";
 import { extractProviderText } from "../ai/provider-response.ts";
 import type { ReviewStrictness } from "../db/operations.ts";
@@ -73,6 +74,9 @@ export async function reviewPullRequest({
   const responseFormat = provider.responseFormat ?? "openai_chat";
   const endpoint = createProviderEndpoint(provider, responseFormat);
   assertReviewInput(input);
+  const system = usesOssPolicy(input.repository.split("/")[0])
+    ? buildSystemPrompt("strict") + "\n" + OSS_REVIEW_RULES
+    : buildSystemPrompt(input.reviewStrictness);
 
   let response: Response;
   try {
@@ -88,13 +92,13 @@ export async function reviewPullRequest({
         ? {
             model: provider.model,
             max_tokens: 1200,
-            system: buildSystemPrompt(input.reviewStrictness),
+            system,
             messages: [{ role: "user", content: JSON.stringify(input) }]
           }
         : {
             model: provider.model,
             messages: [
-              { role: "system", content: buildSystemPrompt(input.reviewStrictness) },
+              { role: "system", content: system },
               { role: "user", content: JSON.stringify(input) }
             ]
           }),

@@ -463,3 +463,17 @@ function result({ changes = 0 } = {}) {
     }
   };
 }
+
+test("owner policy wins over enabled merge settings even with green CI", async () => {
+  const database = createDatabase(Array.from({ length: 3 }, () => result({ changes: 1 })));
+  const requests = [];
+  const outcome = await evaluateMergeDecision({
+    database, maintainerId: 7,
+    repository: { ...repository, owner: "Anasabubakar", full_name: "Anasabubakar/example-repo" },
+    pullRequest, deliveryId: "review-only", installationToken: "example",
+    telegramUserId: 812345678, telegramToken: "example", githubFetcher: passingGitHubFetcher(requests)
+  });
+  assert.equal(outcome, "reviewed");
+  assert.ok(requests.every((request) => request.method === "GET"));
+  assert.deepEqual(database.statements[3].bindings, ["reviewed", 7, 19, 777888]);
+});

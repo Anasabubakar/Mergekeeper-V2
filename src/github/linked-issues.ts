@@ -70,3 +70,28 @@ function isSameRepository(
 ): boolean {
   return owner.toLowerCase() === repository.owner && name.toLowerCase() === repository.name;
 }
+
+// Conservative PR template syntax. Require one explicit closing verb per target.
+export function extractClosingIssues(body: string | null, fullName: string): number[] {
+  const issues = new Set<number>();
+  let fence = "";
+  const visible = (body ?? "").replace(/<!--[\s\S]*?(?:-->|$)/g, "\n");
+  for (const line of visible.split(/\r?\n/)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) {
+      if (marker?.startsWith(fence) && line.trim() === marker) fence = "";
+      continue;
+    }
+    if (marker) {
+      fence = marker;
+      continue;
+    }
+    if (/^(?: {4}|\t|\s*>)/.test(line)) continue;
+    const prose = line.replace(/(`+).*?\1/g, " ").split("`")[0];
+    const pattern = /(?:^|[\s(,;])(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?):?\s+((?:[\w.-]+\/[\w.-]+)?#[1-9]\d*|https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/[1-9]\d*)(?=$|[\s,;.)!])/gi;
+    for (const match of prose.matchAll(pattern)) {
+      for (const number of extractLinkedIssueNumbers(match[1], fullName)) issues.add(number);
+    }
+  }
+  return [...issues];
+}

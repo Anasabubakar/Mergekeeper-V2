@@ -1,3 +1,4 @@
+import { usesOssPolicy } from "../review/oss-policy.ts";
 import { GitHubApiError } from "./app-auth.ts";
 
 const GITHUB_API_URL = "https://api.github.com";
@@ -62,12 +63,13 @@ export async function getGitHubCiStatus({
     })
   ]);
 
-  return evaluateCiStatus(checkRuns, combinedStatus);
+  return evaluateCiStatus(checkRuns, combinedStatus, usesOssPolicy(owner));
 }
 
 function evaluateCiStatus(
   checkRunsPayload: Record<string, unknown>,
-  combinedStatusPayload: Record<string, unknown>
+  combinedStatusPayload: Record<string, unknown>,
+  strict: boolean
 ): GitHubCiStatus {
   const rawCheckRuns = checkRunsPayload.check_runs;
   const totalCheckRuns = checkRunsPayload.total_count;
@@ -116,7 +118,7 @@ function evaluateCiStatus(
     }
 
     if (!PASSING_CHECK_CONCLUSIONS.has(rawCheckRun.conclusion)) {
-      if (isVercelAuthorizationFailure(rawCheckRun)) {
+      if (!strict && isVercelAuthorizationFailure(rawCheckRun)) {
         ignoredFailures.push("Vercel authorization");
       } else {
         hasFailingCheck = true;
@@ -132,11 +134,11 @@ function evaluateCiStatus(
       }
       const statuses = rawStatuses as Array<Record<string, unknown>>;
       const failingStatuses = statuses.filter((status) => status.state === "failure" || status.state === "error");
-      const nonIgnoredFailures = failingStatuses.filter((status) => !isVercelAuthorizationFailure(status));
+      const nonIgnoredFailures = failingStatuses.filter((status) => strict || !isVercelAuthorizationFailure(status));
       for (const status of failingStatuses) {
-        if (isVercelAuthorizationFailure(status)) ignoredFailures.push("Vercel authorization");
+        if (!strict && isVercelAuthorizationFailure(status)) ignoredFailures.push("Vercel authorization");
       }
-      if (nonIgnoredFailures.length > 0) hasFailingCheck = true;
+      if (strict || nonIgnoredFailures.length > 0) hasFailingCheck = true;
       failures.push(...nonIgnoredFailures.map((status) => ciFailure(status, "GitHub status")));
     } else if (combinedState === "pending") {
       hasPendingCheck = true;
@@ -158,6 +160,9 @@ function evaluateCiStatus(
     return { state: "pending", checkCount, ...ignoredFailuresField(ignoredFailures) };
   }
 
+  if (strict && totalStatuses === 0 && !rawCheckRuns.some((run) => run.conclusion === "success")) {
+    return { state: "missing", checkCount };
+  }
   return { state: "passing", checkCount, ...ignoredFailuresField(ignoredFailures) };
 }
 

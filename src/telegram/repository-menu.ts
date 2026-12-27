@@ -1,3 +1,4 @@
+import { usesOssPolicy } from "../review/oss-policy.ts";
 import {
   listActiveRepositories,
   updateRepositoryConfig,
@@ -367,6 +368,18 @@ function repositoryView(repository: RepositoryRow): {
   replyMarkup: TelegramReplyMarkup;
 } {
   const guidance = repository.custom_guidance ?? "none";
+  if (usesOssPolicy(repository.owner)) {
+    return {
+      text: [repository.full_name, "Strict review only • Manual approvals and merges", "Guidance: " + guidance].join("\n"),
+      replyMarkup: { inline_keyboard: [
+        [
+          { text: "Set guidance", callback_data: CALLBACK_PREFIX + "r:" + repository.id + ":guidance_set" },
+          { text: "Clear guidance", callback_data: CALLBACK_PREFIX + "r:" + repository.id + ":guidance_clear" }
+        ],
+        [{ text: "Back", callback_data: CALLBACK_PREFIX + "o:" + repository.owner + ":0" }]
+      ] }
+    };
+  }
   return {
     text: [
       `Repository settings - ${repository.full_name}`,
